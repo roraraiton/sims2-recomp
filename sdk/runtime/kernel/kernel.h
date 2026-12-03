@@ -32,7 +32,6 @@ enum : uint32_t {
     kNoMoreFiles = 0x80000006,
     kUnsuccessful = 0xC0000001,
     kNotImplemented = 0xC0000002,
-    kInvalidInfoClass = 0xC0000003,
     kInvalidHandle = 0xC0000008,
     kInvalidParameter = 0xC000000D,
     kNoSuchFile = 0xC000000F,
@@ -103,6 +102,8 @@ inline uint32_t CallGuest(X86Context& ctx, uint32_t fn, std::initializer_list<ui
 // objects
 enum class ObjType : uint8_t { Event, Semaphore, Mutant, Timer, Thread, File, SymLink, Device, Queue, Other };
 
+struct Waiter;
+
 struct Object {
     ObjType type;
     uint32_t guest = 0;  // body in guest memory, dispatcher header first for waitables
@@ -112,6 +113,7 @@ struct Object {
     bool notification = false;  // manual reset event or notification timer
     uint32_t owner = 0;         // mutant owner thread
     uint32_t recursion = 0;
+    std::vector<Waiter*> waiters;  // Waits blocked on it
     std::string name;
     explicit Object(ObjType t) : type(t) {}
     virtual ~Object() = default;
@@ -140,6 +142,15 @@ int32_t ReleaseMutant(Object& o, uint32_t& status);
 int64_t Now100ns();                           // system time, 100 ns since 1601
 int64_t ToDeadline(int64_t due_100ns);        // relative or absolute to a steady clock deadline in ns
 void QueueDpc(uint32_t dpc, uint32_t arg1, uint32_t arg2);
+// one processor: a thread at DISPATCH_LEVEL or above shuts out every other such thread and every DPC
+uint8_t SetIrql(uint8_t irql);  // returns the previous level
+struct AtDispatchLevel {
+    uint8_t old;
+    AtDispatchLevel() : old(SetIrql(2)) {}
+    ~AtDispatchLevel() { SetIrql(old); }
+    AtDispatchLevel(const AtDispatchLevel&) = delete;
+    AtDispatchLevel& operator=(const AtDispatchLevel&) = delete;
+};
 struct Thread;
 // apc_routine runs on apc_thread with (apc_context, due low, due high) each time the timer fires
 void SetTimer(ObjectRef timer, int64_t due, int32_t period_ms, uint32_t dpc, std::shared_ptr<Thread> apc_thread = nullptr,
@@ -164,6 +175,7 @@ using ThreadRef = std::shared_ptr<Thread>;
 Thread* Current();
 ThreadRef CurrentRef();
 void StartHostThread(const char* name, std::function<void(X86Context&)> fn);
+void NameHostThread(const char* name);  // the calling host thread, as debuggers and profilers list it
 void RunDpcs(X86Context& ctx);
 void InitKernelData();
 void LogGuestStack(X86Context& ctx, int words);
@@ -186,10 +198,6 @@ bool DeleteSymbolicLink(const std::string& link);
 std::string QuerySymbolicLink(const std::string& link);
 std::string ResolvePath(const std::string& xbox_path, uint32_t root_handle);  // host path or empty
 bool ReadGameFile(const std::string& xbox_path, std::vector<uint8_t>& out);  // from a host folder or the disc image
-// io completion (iocp.cpp): queues one packet on a port made by NtCreateIoCompletion; a no-op for other objects
-void PostIoCompletion(const ObjectRef& port, uint32_t key, uint32_t apc_context, uint32_t status, uint32_t information);
-// R12: the one constructor of ObjType::Queue objects, so the type tag and the packet-carrying type always agree
-ObjectRef NewIoCompletion(uint32_t max_threads);
 
 // boot
 bool Boot(std::vector<uint8_t> xbe, const std::string& xbe_name, const std::string& game_dir, const std::string& data_dir);

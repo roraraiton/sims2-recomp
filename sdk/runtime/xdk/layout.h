@@ -129,6 +129,12 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_CDevice_GammaPending
 #define XDK_CDevice_GammaPending 0xFFFFFFFFu
 #endif
+#ifndef XDK_CDevice_RegisterBase
+#define XDK_CDevice_RegisterBase 0xFFFFFFFFu
+#endif
+#ifndef XDK_CDevice_OverlayVBlank
+#define XDK_CDevice_OverlayVBlank 0xFFFFFFFFu
+#endif
 #ifndef XDK_PixelShader_Definition
 #define XDK_PixelShader_Definition 0xFFFFFFFFu
 #endif

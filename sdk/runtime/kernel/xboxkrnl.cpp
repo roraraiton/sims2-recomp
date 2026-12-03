@@ -58,6 +58,10 @@ void PutAnsi(uint32_t str, const char* text) {
 
 uint8_t& Irql() { return G<uint8_t>(Current()->kpcr + 0x24); }
 
+// held by whichever thread is at DISPATCH_LEVEL, as the console's single CPU would be
+std::mutex g_dispatch_level;
+thread_local bool t_at_dispatch = false;
+
 int64_t TimeoutArg(uint32_t ptr) { return ptr ? int64_t(R64(ptr)) : INT64_MAX; }
 
 // KSYSTEM_TIME: readers retry until High1Time equals High2Time
@@ -189,29 +193,31 @@ KERNEL_EXPORT(122, KeLeaveCriticalRegion, 0) { return 0; }
 
 // irql, time
 
-KERNEL_FASTCALL(160, KfRaiseIrql) {
+uint8_t SetIrql(uint8_t irql) {
+    bool dispatch = irql >= 2;
+    if (dispatch && !t_at_dispatch) {
+        g_dispatch_level.lock();
+        t_at_dispatch = true;
+    } else if (!dispatch && t_at_dispatch) {
+        t_at_dispatch = false;
+        g_dispatch_level.unlock();
+    }
     uint8_t old = Irql();
-    Irql() = uint8_t(ctx.ecx);
+    Irql() = irql;
     return old;
 }
 
+KERNEL_FASTCALL(160, KfRaiseIrql) { return SetIrql(uint8_t(ctx.ecx)); }
+
 KERNEL_FASTCALL(161, KfLowerIrql) {
-    Irql() = uint8_t(ctx.ecx);
+    SetIrql(uint8_t(ctx.ecx));
     return 0;
 }
 
-KERNEL_EXPORT(129, KeRaiseIrqlToDpcLevel, 0) {
-    uint8_t old = Irql();
-    Irql() = 2;
-    return old;
-}
+KERNEL_EXPORT(129, KeRaiseIrqlToDpcLevel, 0) { return SetIrql(2); }
 
 // one processor: synch level is dispatch level
-KERNEL_EXPORT(130, KeRaiseIrqlToSynchLevel, 0) {
-    uint8_t old = Irql();
-    Irql() = 2;
-    return old;
-}
+KERNEL_EXPORT(130, KeRaiseIrqlToSynchLevel, 0) { return SetIrql(2); }
 
 KERNEL_EXPORT(103, KeGetCurrentIrql, 0) { return Irql(); }
 KERNEL_EXPORT(121, KeIsExecutingDpc, 0) { return 0; }
@@ -1177,7 +1183,7 @@ KERNEL_EXPORT(95, KeBugCheck, 1) {
 }
 
 KERNEL_EXPORT(49, HalReturnToFirmware, 1) {
-    LOGI("HalReturnToFirmware(%u): the title asked to leave", a[0]);
+    LOGR("HalReturnToFirmware(%u): the title asked to leave", a[0]);
     // quick reboot into a recompiled image, the XAPI wrote the launch data page: restart into its executable with it
     uint32_t page = R32(g_launch_data_page_va);
     if (a[0] == 2 && page) {
@@ -1196,7 +1202,11 @@ KERNEL_EXPORT(49, HalReturnToFirmware, 1) {
     Shutdown(0);
 }
 
-KERNEL_EXPORT(360, HalInitiateShutdown, 0) { Shutdown(0); }
+KERNEL_EXPORT(360, HalInitiateShutdown, 0) {
+    LOGR("HalInitiateShutdown: the title asked to leave");
+    LogGuestStack(ctx, 256);
+    Shutdown(0);
+}
 KERNEL_EXPORT(358, HalIsResetOrShutdownPending, 0) { return 0; }
 KERNEL_EXPORT(47, HalRegisterShutdownNotification, 2) { return 0; }
 // the file cache in pages: nothing is cached here, the size only goes back to the title
@@ -1231,7 +1241,7 @@ KERNEL_EXPORT(24, ExQueryNonVolatileSetting, 5) {
     switch (index) {
         case 7: v = 1; break;                      // XC_LANGUAGE english
         case 8: v = VideoFlags(); break;          // XC_VIDEO_FLAGS
-        case 9: v = 0x00010001; break;             // XC_AUDIO_FLAGS stereo
+        case 9: v = 0; break;                      // XC_AUDIO_FLAGS stereo
         case 0x103: v = 0x00400100; break;         // XC_FACTORY_AV_REGION NTSC-M
         case 0x104: v = 1; break;                  // XC_FACTORY_GAME_REGION north america
         case 0x12: v = 1; break;                   // XC_DVD_REGION
@@ -1244,7 +1254,7 @@ KERNEL_EXPORT(24, ExQueryNonVolatileSetting, 5) {
         if (value && len >= 0x100) {
             W32(value + 0xE8, 1);                     // language
             W32(value + 0xEC, VideoFlags());          // video flags
-            W32(value + 0xF0, 0x00010001);            // audio flags
+            W32(value + 0xF0, 0);                     // audio flags, stereo
             W32(value + 0x58, 0x00400100);            // factory video standard
             W32(value + 0x2C, 1);                     // factory game region
         }

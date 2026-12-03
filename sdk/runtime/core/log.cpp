@@ -10,6 +10,10 @@
 #include <thread>
 #include <vector>
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+
 namespace fs = std::filesystem;
 
 namespace logx {
@@ -51,8 +55,14 @@ void Init(const std::string& dir, const std::string& prefix, bool append) {
 
 const std::string& Path() { return g_path; }
 
+// XBE_VERBOSE set: a release build logs everything a debug build does, without its run numbered files
+static bool Verbose() {
+    static const bool on = kVerbose || std::getenv("XBE_VERBOSE") != nullptr;
+    return on;
+}
+
 void Write(Level lv, const char* fmt, ...) {
-    if (!kVerbose && lv < Level::Error) return;
+    if (!Verbose() && lv < Level::Error) return;
     char msg[4096];
     va_list ap;
     va_start(ap, fmt);
@@ -63,14 +73,20 @@ void Write(Level lv, const char* fmt, ...) {
     auto tid = std::hash<std::thread::id>()(std::this_thread::get_id()) & 0xFFFF;
     std::lock_guard<std::mutex> lock(g_mutex);
     char line[4300];
-    int n = kVerbose ? std::snprintf(line, sizeof(line), "[%9.3f] [%s] [t%04zx] %s\n", t, names[int(lv)], size_t(tid), msg)
+    int n = Verbose() ? std::snprintf(line, sizeof(line), "[%9.3f] [%s] [t%04zx] %s\n", t, names[int(lv)], size_t(tid), msg)
                      : std::snprintf(line, sizeof(line), "[%9.3f] %s%s\n", t, lv == Level::Error ? "error: " : "", msg);
     n = std::min(n, int(sizeof(line)) - 1);
     if (g_file) {
         std::fwrite(line, 1, size_t(n), g_file);
         if (lv >= Level::Warn) std::fflush(g_file);
     }
+#ifdef __ANDROID__
+    // an app's stderr goes nowhere on Android: logcat carries the lines instead
+    __android_log_write(lv == Level::Error ? ANDROID_LOG_ERROR : lv == Level::Warn ? ANDROID_LOG_WARN : ANDROID_LOG_INFO,
+                        "pes5", line);
+#else
     std::fwrite(line, 1, size_t(n), stderr);
+#endif
 }
 
 void Flush() {

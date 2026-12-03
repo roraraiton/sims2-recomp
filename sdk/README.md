@@ -2,7 +2,9 @@
 
 A tool for creating unofficial native PC ports of original Xbox games. Games are statically recompiled from their x86 XBE into native 64 bit Windows executables. The game's x86 code is translated to C++ ahead of time. The Xbox kernel and the XDK libraries (Direct3D 8, DirectSound, XAPI, XNet) are implemented at the API level on Windows. Everything is drawn with a native Direct3D 12 renderer and played through XAudio2.
 
-This tool was originally created for porting [Tom Clancy's Splinter Cell: Double Agent](https://github.com/TGP482/SCDoubleAgent-XBERecomp).
+This tool was originally created for porting [Tom Clancy's Splinter Cell: Double Agent](https://github.com/TGP482/SCDoubleAgent-XBERecomp) and was later used to port:
+- [BLACK](https://github.com/TGP482/BLACK-XBERecomp)
+- [007: From Russia With Love](https://github.com/TGP482/007FRWL-XBERecomp)
 
 > [!NOTE]
 > This project does not include any game assets. You must provide the files from your own legally acquired copy of the game to install or build.
@@ -25,7 +27,7 @@ This tool was originally created for porting [Tom Clancy's Splinter Cell: Double
 2. Put the game's XBE and its data folders in the `assets` folder. No game files, keys or generated code belong in any repository.
 3. Run `xbe_symbols`, which `build.bat` does on the first build:
    ```
-   xbe_symbols assets\default.xbe sdk\xdk --out config\game.toml
+   xbe_symbols assets\default.xbe sdk\xdk --library MyGame.dll --out config\game.toml
    ```
    This prints the XBE's library versions, picks `xdk/<build>/signatures.toml` and finds the XDK functions and data the host replaces, then writes the config: `[xbe]` with a partition count and the code sections, the `layout.toml` include, `[symbols]` and `[data]`. Misses and ambiguous names are listed and left at 0, which become trapping stubs. It stops when no `signatures.toml` exists for the XBE's build.
 4. Fill in `app::kGame` in `src/common/game_info.cpp`: title, window name, log and settings file names, splash, the xbe to exe table, game options, and the hooks for loading, the window, drawing and the pads.
@@ -45,6 +47,7 @@ A new XDK build needs `xdk/<build>/layout.toml` and signatures made from titles 
 - **Instruction Hooks** - Adds `[[hook]]`, which calls a game function before or after any instruction, and can return from or jump within the function.
 - **Analysis Overrides** - Adds `[[function]]`, `[[switch]]` and `[xbe] data_ranges` to add functions, set switch targets and mark data the analysis gets wrong.
 - **Incremental Builds** - Only rewrites generated files when their content changes, keeping rebuilds fast.
+- **Game Code on the Player's PC** - Builds the recompiled code into `<exe>.dll` on the first start of a release, from the player's own XBE, with the bundled recompiler, Clang and LLD behind a progress window. A release ships no game code.
 - **XDK Signatures** - Finds the XDK functions and data in a new game automatically and writes its config.
 - **LTCG Libraries** - Supports games built with link time code generation, where library functions take their arguments in registers.
 
@@ -58,8 +61,6 @@ A new XDK build needs `xdk/<build>/layout.toml` and signatures made from titles 
 ### Graphics
 - **Direct3D 8** - Implements Direct3D 8 as the XDK does it, including immediate mode draws, palettes, gamma ramps and Direct3D code built into the game.
 - **Native Direct3D 12 Renderer** - Translates the Xbox's vertex programs, pixel combiners and fixed function pipeline to HLSL, with rendering on its own thread.
-- **Shader Cache** - Compiles shaders and pipelines on worker threads and keeps them in a `shadercache` folder beside the exe between runs; pipeline blobs are only reused on the adapter and driver that made them.
-- **HDR Output** - Presents through an HDR swap chain when `hdr` in the settings file is `auto` (only when the window's display has HDR on in Windows) or `on`, mapping the game's SDR image so its white lands at `hdr_paper_white` nits and highlights stay within `hdr_peak` (0 takes the display's own maximum). `off`, the default, keeps the SDR swap chain and present exactly as before. What the swap chain ended up as, and why, is `app::Hdr()`, for a game's settings UI to show.
 - **Renderer Extensions** - Allows a game to change render targets, add passes and add to the generated shaders through `gpu::Extension`, set with `gpu::SetExtension` from `GameInfo::init`.
 
 ### Audio
@@ -76,7 +77,7 @@ A new XDK build needs `xdk/<build>/layout.toml` and signatures made from titles 
 
 ### Miscellaneous
 - **Boot Splash** - Place a `splash.png` (or `.bmp`) beside the exe to display a splash screen at launch.
-- **Diagnostics** - Logs frame timing with `XBE_PERF`, captures a frame with F3 when `XBE_CAPTURE_DIR` is set (each texture it dumps as `tex_<address>.bmp` is also listed in `frame.txt` as guest memory held it, with how many of its levels are all zero, so a black dump tells a texture the game left zero from one decoded wrong; with `XBE_CAPTURE_PROBE=x,y`, fractions of the picture, the capture also lists every clear and draw that changed that pixel or reached it and logs the last change) and enables the Direct3D 12 debug layer with `XBE_D3D12_DEBUG`.
+- **Diagnostics** - Logs frame timing with `XBE_PERF`, captures a frame with F3 when `XBE_CAPTURE_DIR` is set and enables the Direct3D 12 debug layer with `XBE_D3D12_DEBUG`.
 - **Headless Harness** - Builds and runs a game on Linux without a window, GPU, audio or controller, for testing.
 - **SDK Sync** - Keeps the `sdk/` copies in game repositories in step with this repository.
 

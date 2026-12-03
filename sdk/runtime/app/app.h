@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -14,22 +15,19 @@ struct Pad;
 namespace app {
 
 enum class DisplayMode : uint32_t { Fullscreen, Borderless, Windowed };
+inline constexpr uint32_t kFpsCapRefresh = 1;  // fps_cap: just under the monitor's refresh rate
 
 struct Settings {
     DisplayMode display_mode = DisplayMode::Borderless;
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
     uint32_t render_percent = 100;   // of the output height
-    uint32_t fps_cap = 60;           // 0 unlimited
+    uint32_t fps_cap = 60;           // 0 unlimited, kFpsCapRefresh the monitor's refresh rate
     bool vsync = true;
     uint32_t aniso = 0;              // 0 as the game asks
-    // the shape the frame is drawn and shown at: auto is the real output aspect, else 4:3, 16:9, 16:10, 21:9 or 32:9
-    std::string aspect_ratio = "auto";
-    bool ultrawide = true;  // false: the frame stays 16:9 and every number below is exactly what it was
+    bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
+    bool dump_textures = false;      // each texture once into textures\dumps\ beside the exe
+    uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks
-    // HDR output (gpu/d3d12.cpp): off never, auto when the window's display is in HDR in Windows, on always
-    std::string hdr = "off";
-    uint32_t hdr_paper_white = 200;  // nits the game's white is shown at in HDR
-    uint32_t hdr_peak = 0;           // nits nothing goes past in HDR, 0 the display's own maximum
 };
 
 Settings& Get();
@@ -46,29 +44,6 @@ Mode Output();
 float RenderScale(uint32_t guest_height);
 // the output is 3:2 or wider: the console reports a widescreen TV and the frame is shown 16:9, else 4:3 as on a 4:3 TV
 bool Widescreen();
-// how much wider than 16:9 the frame is rendered, 1 to 4; exactly 1 when ultrawide is off, the output is not
-// widescreen, or the chosen aspect is no wider than 16:9. widening moves the viewport offset, never its scale,
-// so the extra width is extra world at the sides: Hor+ at an unchanged vertical field of view
-float AspectWiden();
-// the aspect the frame is presented at: the widened 16:9 on a widescreen output, else 4:3
-float TargetAspect();
-
-// HDR output: the settings read each present, so a change shows at once without app::ApplyDisplay
-enum class HdrMode { Off, Auto, On };
-HdrMode HdrWanted();        // the setting, parsed: anything but "auto" and "on" is off
-uint32_t PaperWhiteNits();  // the setting, clamped to 80-480 nits, the range Windows offers SDR content in HDR
-uint32_t PeakNits();        // the setting, 0 means the display decides, else clamped to 80-10000 nits
-// set by the renderer each time the swap chain is made or the window's display changes, read by the UI
-struct HdrStatus {
-    bool active;                // the swap chain is FP16 scRGB
-    bool display_capable;       // the window's display is in HDR in Windows: DXGI reports it in PQ
-    uint32_t display_max_nits;  // that display's peak as it reports it, also when HDR is off; 0 unknown
-    // never null, lowercase without a full stop: why HDR is off, or, active on a display Windows runs in SDR, why
-    // the picture stays at SDR brightness; "" when active on an HDR display
-    const char* why;
-};
-HdrStatus Hdr();
-void SetHdr(const HdrStatus&);
 
 std::filesystem::path ExeDir();
 // the game in assets (game_files.cpp): its folder and this executable's xbe, from the extracted files or a disc
@@ -78,8 +53,26 @@ struct GameFiles {
     std::vector<uint8_t> xbe;
 };
 bool FindGame(GameFiles& game);
+std::string Sha1(const std::vector<uint8_t>& data);  // lower case hex
+// the recompiled code, <exe>.dll, built from the game in assets when missing or out of date (game_code.cpp) and
+// loaded; false after telling the player why the game cannot start, or when they chose not to start it yet
+bool PrepareGameCode(const GameFiles& game);
 int Instance();  // --instance N on the command line, 0 without: a second copy on this PC for system link tests
-void* Window();  // HWND
+void* Window();  // HWND, or the SDL_Window on Linux
+void Quit();     // closes the game window, which ends the run
+void Post(std::function<void()> fn);  // any thread: fn runs on the window thread
+// a message box over the game window, or alone before it is up: an error, or a warning asking yes or no (no the
+// default)
+void ShowError(const std::wstring& text);
+bool AskYesNo(const std::wstring& text);
+#ifndef _WIN32
+// render thread, inside UiLock: the window's size, the time and the controllers for ImGui's next frame, whose input
+// the window thread feeds it
+void UiFrame();
+Mode WindowPixels();                      // any thread: the game window's drawable size
+void SetDisplay(uint32_t sdl_display);    // the display fullscreen goes to, 0 the window's own
+std::string Utf8(const std::wstring& text);
+#endif
 // boot splash: GameInfo::splash .bmp or .png beside the exe, up before the game window
 bool OpenSplash();        // window thread, at launch; false without one, and the game window opens at once
 void SplashFirstFrame();  // the game's first Swap: waits out the splash's minimum, then opens the game window
@@ -120,11 +113,8 @@ struct GameInfo {
     void (*ui)(double fps);        // each frame inside the ImGui frame, UiLock held
     void (*pad)(int port, input::Pad& pad);  // a polled pad before the game gets it
     void (*rumble)(int port, uint16_t& left, uint16_t& right);
-    // The rows of the console's frame that hold picture. A TV overscanned the 480-line signal, so a
-    // title could draw a shorter picture inside the frame and no console ever showed the dead rows;
-    // a PC window has no overscan and shows them as black bars at the top and bottom. The host
-    // presents these rows alone, scaled to the output. Height 0 presents the whole frame.
-    uint32_t picture_top = 0, picture_height = 0;
+    // Linux: window thread, each SDL_Event after ImGui's; true leaves it unhandled by the host
+    bool (*event)(const void* sdl_event) = nullptr;
 };
 extern const GameInfo kGame;
 

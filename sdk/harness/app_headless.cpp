@@ -1,5 +1,6 @@
 // the host side without a window: settings at their defaults, the run folder as the exe folder
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <mutex>
@@ -33,6 +34,14 @@ int Instance() {
     return n;
 }
 void* Window() { return nullptr; }
+void Quit() { std::exit(0); }
+void Post(std::function<void()> fn) { fn(); }
+void ShowError(const std::wstring& text) { std::fprintf(stderr, "%ls\n", text.c_str()); }
+bool AskYesNo(const std::wstring& text) {
+    ShowError(text);
+    return false;
+}
+void UiFrame() {}
 
 bool OpenSplash() { return false; }
 void SplashFirstFrame() {}

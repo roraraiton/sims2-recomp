@@ -1,7 +1,5 @@
 #pragma once
 #include <array>
-#include <atomic>
-#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -10,7 +8,7 @@
 // this to D3D12; nothing here models the console's GPU.
 namespace gpu {
 
-// D3DRS indices of the XDK 5849 build this title links, taken from its own tables
+// D3DRS indices of XDK 4831 and 5849, which number them alike, taken from their own tables
 enum : uint32_t {
     kRsDeferredFirst = 92,
     kRsFogEnable = 92,
@@ -112,6 +110,10 @@ enum : uint32_t {
     kMPsDotMapping = 0x1E74,
     kMPsInputTexture = 0x1E78,
     kMDepthClipControl = 0x1D78,
+    // visibility tests, sent as raw commands rather than render states
+    kMClearReport = 0x17C8,
+    kMCountEnable = 0x17CC,
+    kMGetReport = 0x17D0,
 };
 
 // texture stage state indices
@@ -153,6 +155,10 @@ struct Viewport {
 struct Surface {
     uint32_t header = 0;  // guest D3DSurface
     uint32_t data = 0, format = 0, size = 0;
+    uint32_t top = 0;   // presented: the first row the title drew, 0 the surface's top
+    uint32_t rows = 0;  // presented: the row past the last the title drew, 0 all of them
+    uint32_t left = 0;  // presented: the first column the title drew
+    uint32_t cols = 0;  // presented: the column past the last the title drew, 0 all of them
 };
 
 struct State {
@@ -183,45 +189,9 @@ struct State {
     uint32_t light_enable = 0;                         // bit per light
     float ss_offset_x = 0, ss_offset_y = 0;
     float zscale = 16777215.0f;  // depth buffer units per 1.0
-    // The device's SuperSampleScale: render target pixels per pixel of the title's frame. A supersampling multisample
-    // type (D3DMULTISAMPLE_*_SUPERSAMPLE_*) renders the back buffer this many times larger and filters it down at present,
-    // so a vertex program's screen space positions are in those pixels while the title's surfaces, viewport, scissors
-    // and rects stay in the frame's. 1 for any other render target or multisample type.
-    float super_x = 1, super_y = 1;
-
-    // Not API state, and kept last: the render thread's recorder sends the plain data before it. A bit per 64 byte
-    // block of this State, set by whoever writes the block, so the recorder compares only the blocks written since its
-    // last command with what it sent (render_thread.cpp, SendState). A writer marks after writing; a State made, copied
-    // or assigned whole has every block marked. A mark is an atomic or: the setters that take no device lock may run on
-    // another guest thread than the draws, and the old full compare lost no write that way, so neither may two marks of
-    // one word. The recorder takes a word with an exchange, so a mark made while it runs stays for its next command.
-    // XBE_STATE_VERIFY=1 logs a change no mark covered.
-    static constexpr size_t kBlock = 64, kDirtyWords = 12;
-    struct Dirty {
-        std::array<std::atomic<uint64_t>, kDirtyWords> words;
-        Dirty() { All(); }
-        Dirty(const Dirty&) { All(); }
-        Dirty& operator=(const Dirty&) {
-            All();
-            return *this;
-        }
-        void All() {
-            for (auto& w : words) w.store(~0ull, std::memory_order_release);
-        }
-    };
-    mutable Dirty dirty;
-
-    // n bytes at p, inside this State, were written
-    void Mark(const void* p, size_t n) const {
-        if (!n) return;
-        size_t at = size_t(static_cast<const uint8_t*>(p) - reinterpret_cast<const uint8_t*>(this));
-        size_t first = at / kBlock, last = (at + n - 1) / kBlock;
-        for (size_t w = first / 64; w <= last / 64; w++) {
-            size_t lo = w == first / 64 ? first % 64 : 0, hi = w == last / 64 ? last % 64 : 63;
-            dirty.words[w].fetch_or((~0ull << lo) & (~0ull >> (63 - hi)), std::memory_order_release);
-        }
-    }
+    // a pretransformed quad's stage 0 texture coordinates, low u v then high u v; quad_uv_set 0 for any other draw
+    std::array<float, 4> quad_uv{};
+    uint32_t quad_uv_set = 0;
 };
-static_assert(sizeof(State) <= State::kDirtyWords * 64 * State::kBlock, "State::dirty has a bit per 64 byte block");
 
 }  // namespace gpu

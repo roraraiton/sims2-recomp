@@ -81,19 +81,6 @@ void MarkExited(Thread& t, uint32_t code) {
     SignalChanged();
 }
 
-void NameHostThread(const char* name) {
-#ifdef _WIN32
-    wchar_t w[64];
-    size_t i = 0;
-    for (; name[i] && i < 63; i++) w[i] = wchar_t(name[i]);
-    w[i] = 0;
-    using Fn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
-    static Fn set = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription")));
-    if (set) set(GetCurrentThread(), w);
-#else
-    pthread_setname_np(pthread_self(), name);
-#endif
-}
 
 // recompiled code nests host frames as deep as the guest's calls, give it room
 void Spawn(std::function<void()> fn) {
@@ -122,6 +109,20 @@ void Spawn(std::function<void()> fn) {
 }
 
 }  // namespace
+
+void NameHostThread(const char* name) {
+#ifdef _WIN32
+    wchar_t w[64];
+    size_t i = 0;
+    for (; name[i] && i < 63; i++) w[i] = wchar_t(name[i]);
+    w[i] = 0;
+    using Fn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+    static Fn set = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription")));
+    if (set) set(GetCurrentThread(), w);
+#else
+    pthread_setname_np(pthread_self(), name);
+#endif
+}
 
 Thread* Current() { return t_current.get(); }
 ThreadRef CurrentRef() { return t_current; }
@@ -177,6 +178,7 @@ void StartThread(ThreadRef t) {
         else
             code = CallGuest(ctx, si.start_routine, {si.start_context});
         LOGI("thread %X returned %08X", t->id, code);
+        SetIrql(0);
         MarkExited(*t, code);
         Unregister(t.get());
         t_current.reset();
@@ -202,6 +204,7 @@ void StartHostThread(const char* name, std::function<void(X86Context&)> fn) {
 void ExitThread(uint32_t code) {
     Thread* t = Current();
     if (t) {
+        SetIrql(0);  // never leave the dispatch lock held by a thread that is gone
         LOGI("thread %X exits with %08X", t->id, code);
         MarkExited(*t, code);
         Unregister(t);
@@ -234,8 +237,11 @@ void SuspendPoint() {
 }
 
 void QueueApc(Thread& t, uint32_t routine, uint32_t a1, uint32_t a2, uint32_t a3) {
-    std::lock_guard<std::mutex> lock(t.apc_lock);
-    t.apcs.push_back({routine, a1, a2, a3});
+    {
+        std::lock_guard<std::mutex> lock(t.apc_lock);
+        t.apcs.push_back({routine, a1, a2, a3});
+    }
+    std::lock_guard<std::mutex> lock(DispatchLock());
     SignalChanged();
 }
 

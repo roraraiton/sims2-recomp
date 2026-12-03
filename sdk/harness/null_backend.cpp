@@ -64,11 +64,11 @@ public:
         drawing_ = snap_ || (every && (frames_ + 1) % every == 0);
         if (drawing_) reference::BeginFrame();
         harness::g_frames = frames_ + 1;
-        if (++frames_ % 60 == 0) LOGI("renderer: frame %llu, %llu draws, %llu empty frames", frames_, draws_, empty_);
+        if (++frames_ % 60 == 0) LOGI("renderer: frame %llu, %llu draws, %llu empty frames, band %u..%u", frames_, draws_, empty_, front.top, front.rows);
         if (cap && frames_ % cap == 0) list_ = std::fopen(File("cap/draws_%05llu.txt", frames_).c_str(), "w");
     }
     void Sync(uint32_t, uint32_t) override {}
-    void SyncLate(uint32_t, uint32_t) override {}
+    void SyncLate(uint32_t) override {}
     void Flush() override {}
     void SetGamma(const uint8_t*) override {}
 
@@ -82,8 +82,8 @@ private:
     // one draw's state, textures, transforms, declaration and first vertex
     void List(const State& s, uint32_t prim, uint32_t start, uint32_t count) {
         FILE* f = list_;
-        std::fprintf(f, "DRAW prim=%u n=%u vs=%X ps=%X rt=%08X tex0=%08X light=%u blend=%u %X %X cw=%X at=%u z=%u\n", prim, count,
-                     s.vs_handle, s.ps ? s.ps->handle : 0, s.rt.data, s.textures[0], s.rs[kRsLighting], s.simple[kMBlendEnable >> 2],
+        std::fprintf(f, "DRAW prim=%u n=%u vs=%X ps=%X rt=%08X tex0=%08X pal0=%08X light=%u blend=%u %X %X cw=%X at=%u z=%u\n", prim, count,
+                     s.vs_handle, s.ps ? s.ps->handle : 0, s.rt.data, s.textures[0], s.palettes[0], s.rs[kRsLighting], s.simple[kMBlendEnable >> 2],
                      s.simple[kMSrcBlend >> 2], s.simple[kMDestBlend >> 2], s.simple[kMColorWriteEnable >> 2],
                      s.simple[kMAlphaTestEnable >> 2], s.rs[kRsZEnable]);
         const auto& t0 = s.tss[0];

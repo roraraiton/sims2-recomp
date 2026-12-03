@@ -1,5 +1,3 @@
-#if defined(_WIN32)
-
 // the host: window, message loop, crash dumps; the game is described by app::kGame
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -15,6 +13,7 @@
 #include <chrono>
 #include <csignal>
 #include <cwchar>
+#include <memory>
 #include <thread>
 
 #include <imgui.h>
@@ -34,7 +33,7 @@ namespace app {
 namespace {
 
 HWND g_hwnd = nullptr;
-constexpr UINT kApplyDisplay = WM_APP + 1, kOpenWindow = WM_APP + 2;
+constexpr UINT kApplyDisplay = WM_APP + 1, kOpenWindow = WM_APP + 2, kRun = WM_APP + 3;
 bool g_mode_changed = false;
 bool g_apply_posted = false;  // a display apply is waiting in the queue or running
 
@@ -163,6 +162,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             return 0;
+        case kRun: {
+            std::unique_ptr<std::function<void()>> fn(reinterpret_cast<std::function<void()>*>(lp));
+            (*fn)();
+            return 0;
+        }
         case WM_CLOSE:
             DestroyWindow(hwnd);
             return 0;
@@ -190,6 +194,17 @@ int Instance() {
 }
 
 void* Window() { return g_hwnd; }
+void Quit() { PostMessageW(g_hwnd, WM_CLOSE, 0, 0); }
+
+void Post(std::function<void()> fn) {
+    PostMessageW(g_hwnd, kRun, 0, reinterpret_cast<LPARAM>(new std::function<void()>(std::move(fn))));
+}
+
+void ShowError(const std::wstring& text) { MessageBoxW(g_hwnd, text.c_str(), kGame.short_title, MB_ICONERROR); }
+
+bool AskYesNo(const std::wstring& text) {
+    return MessageBoxW(g_hwnd, text.c_str(), kGame.short_title, MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) == IDYES;
+}
 
 std::recursive_mutex& UiLock() {
     static std::recursive_mutex m;
@@ -199,10 +214,37 @@ std::recursive_mutex& UiLock() {
 void ApplyDisplay() { PostMessageW(g_hwnd, kApplyDisplay, 0, 0); }
 void OpenGameWindow(bool apply) { SendMessageW(g_hwnd, kOpenWindow, apply, 0); }
 
+namespace {
+
+// the game window's monitor's refresh rate, read again each second (a mode change, a move to another monitor); 0
+// when unreadable
+uint32_t RefreshRate() {
+    static uint32_t rate = 0;
+    static ULONGLONG next = 0;
+    if (ULONGLONG now = GetTickCount64(); now >= next) {
+        next = now + 1000;
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        DEVMODEW mode{};
+        mode.dmSize = sizeof(mode);
+        rate = GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi) &&
+                       EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1
+                   ? mode.dmDisplayFrequency
+                   : 0;
+    }
+    return rate;
+}
+
+}  // namespace
+
 void Pace() {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
     uint32_t cap = Get().fps_cap;
+    // a few under the refresh rate, so a variable refresh display stays in its range and vsync never waits a whole
+    // refresh
+    constexpr uint32_t kRefreshMargin = 3;
+    if (cap == kFpsCapRefresh) cap = RefreshRate() > kRefreshMargin ? RefreshRate() - kRefreshMargin : 0;
     auto now = clock::now();
     if (!cap) {
         next = now;
@@ -234,6 +276,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     app::GameFiles game;
     if (!app::FindGame(game)) return 1;
+    if (!app::PrepareGameCode(game)) return 1;
 
     bool splash = app::OpenSplash(), handover = app::StartHandover();
 
@@ -242,9 +285,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     wc.lpfnWndProc = app::WndProc;
     wc.hInstance = inst;
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
-    // without this the class cursor is NULL, so the window keeps whatever the shell last set -
-    // the app-starting spinner stays over the game for as long as it runs
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
     wc.lpszClassName = app::kGame.name;
     RegisterClassExW(&wc);
@@ -285,5 +325,3 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     logx::Flush();
     kernel::Shutdown(0);
 }
-
-#endif  // defined(_WIN32)

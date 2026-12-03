@@ -1,7 +1,5 @@
 #pragma once
-// Winsock on POSIX sockets, off Windows. xdk/xnet.cpp is written against the Winsock API because the guest
-// XNet thunks are; this maps that surface onto BSD sockets so one source serves both platforms. The headless
-// harness reaches it through its own <winsock2.h> shim, which includes this file.
+// Winsock names on POSIX sockets, for xnet.cpp off Windows
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>

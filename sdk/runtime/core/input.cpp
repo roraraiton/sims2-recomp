@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <iterator>
 #include <mutex>
+#include <utility>
 
 #include <SDL3/SDL.h>
 
@@ -38,8 +39,10 @@ void RemovePad(SDL_JoystickID id) {
     }
 }
 
-// once a millisecond at most, however many ports and threads read
+// once a millisecond at most, however many ports and threads read; on Linux the window thread pumps SDL's events and
+// passes the controllers' on (OnDevice)
 void UpdatePads() {
+#ifdef _WIN32
     static uint64_t last = 0;
     uint64_t now = SDL_GetTicks();
     if (!g_sdl || now == last) return;
@@ -50,11 +53,13 @@ void UpdatePads() {
         if (e.type == SDL_EVENT_GAMEPAD_ADDED) AddPad(e.gdevice.which);
         else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) RemovePad(e.gdevice.which);
     }
+#endif
 }
 
 }  // namespace
 
 void Init() {
+    if (g_sdl) return;  // started already for the game code window
     // WGI reads the triggers apart and HIDAPI takes PlayStation and Switch pads. Reads come from the guest's threads,
     // so SDL's own thread takes the device notices.
     SDL_SetHint(SDL_HINT_JOYSTICK_THREAD, "1");
@@ -78,7 +83,20 @@ void Init() {
     }
 }
 
+void OnDevice(bool added, uint32_t id) {
+    std::lock_guard lock(g_lock);
+    if (!g_sdl) return;
+    if (added) AddPad(id);
+    else RemovePad(id);
+}
+
 Pad Poll(int port) {
+    Pad p = Read(port);
+    if (app::kGame.pad) app::kGame.pad(port, p);
+    return p;
+}
+
+Pad Read(int port) {
     Pad p;
     {
         std::lock_guard lock(g_lock);
@@ -107,8 +125,28 @@ Pad Poll(int port) {
             p.ry = int16_t(-1 - axis(SDL_GAMEPAD_AXIS_RIGHTY));
         }
     }
-    if (app::kGame.pad) app::kGame.pad(port, p);
     return p;
+}
+
+bool Connected() {
+    std::lock_guard lock(g_lock);
+    UpdatePads();
+    for (SDL_Gamepad* pad : g_pads)
+        if (pad) return true;
+    return false;
+}
+
+uint16_t HeldOnAnyController() {
+    constexpr std::pair<SDL_GamepadButton, uint16_t> kFaceButtons[] = {
+        {SDL_GAMEPAD_BUTTON_SOUTH, 0x1000}, {SDL_GAMEPAD_BUTTON_EAST, 0x2000},
+        {SDL_GAMEPAD_BUTTON_WEST, 0x4000},  {SDL_GAMEPAD_BUTTON_NORTH, 0x8000}};
+    std::lock_guard lock(g_lock);
+    UpdatePads();
+    uint16_t held = 0;
+    for (SDL_Gamepad* pad : g_pads)
+        for (auto [button, mask] : kFaceButtons)
+            if (pad && SDL_GetGamepadButton(pad, button)) held |= mask;
+    return held;
 }
 
 // the motors run until set again

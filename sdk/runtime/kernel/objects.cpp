@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <map>
 #include <queue>
@@ -8,14 +7,22 @@
 
 namespace kernel {
 
+struct Waiter {
+    std::condition_variable cv;
+};
+
 namespace {
 
 std::mutex g_dispatch;
-std::condition_variable g_cv;
+std::vector<Waiter*> g_waiters;  // every blocked Wait, for SignalChanged
 
 std::mutex g_handles_lock;
 std::unordered_map<uint32_t, ObjectRef> g_handles;
 uint32_t g_next_handle = 0x1000;
+// handles closed, the last one on top: like the console's handle table, a new handle takes the one closed most
+// recently. A title may keep a handle's value across a close and the open that follows it: Pro Evolution Soccer 5's
+// option file loader closes its file, opens it again and reads through the value it held before (0x384AAA, 0x384B56)
+std::vector<uint32_t> g_free_handles;
 
 std::mutex g_ptr_lock;
 struct PtrEntry {
@@ -32,12 +39,48 @@ std::unordered_map<std::string, std::weak_ptr<Object>> g_names;
 }  // namespace
 
 std::mutex& DispatchLock() { return g_dispatch; }
-void SignalChanged() { g_cv.notify_all(); }
+void SignalChanged() {
+    for (Waiter* w : g_waiters) w->cv.notify_one();
+}
+
+// only the threads blocked on this object; waking every waiter on each signal kept file reader threads busy
+static void Wake(Object& o) {
+    for (Waiter* w : o.waiters) w->cv.notify_one();
+}
+
+// a Wait's place on its objects' waiter lists while it blocks, under the dispatcher lock
+struct Queued {
+    const std::vector<ObjectRef>& objs;
+    Waiter w;
+    bool on = false;
+    void Add() {
+        for (auto& o : objs) {
+            if (o) o->waiters.push_back(&w);
+        }
+        g_waiters.push_back(&w);
+        on = true;
+    }
+    void Remove() {
+        if (!on) return;
+        for (auto& o : objs) {
+            if (o) std::erase(o->waiters, &w);
+        }
+        std::erase(g_waiters, &w);
+        on = false;
+    }
+    ~Queued() { Remove(); }
+};
 
 uint32_t NewHandle(ObjectRef obj) {
     std::lock_guard<std::mutex> lock(g_handles_lock);
-    uint32_t h = g_next_handle;
-    g_next_handle += 4;
+    uint32_t h;
+    if (!g_free_handles.empty()) {
+        h = g_free_handles.back();
+        g_free_handles.pop_back();
+    } else {
+        h = g_next_handle;
+        g_next_handle += 4;
+    }
     g_handles[h] = std::move(obj);
     return h;
 }
@@ -51,7 +94,9 @@ ObjectRef FromHandle(uint32_t handle) {
 
 bool CloseHandle(uint32_t handle) {
     std::lock_guard<std::mutex> lock(g_handles_lock);
-    return g_handles.erase(handle) != 0;
+    if (!g_handles.erase(handle)) return false;
+    g_free_handles.push_back(handle);
+    return true;
 }
 
 uint32_t DuplicateHandle(uint32_t handle) {
@@ -93,14 +138,6 @@ ObjectRef FromPointer(uint32_t guest) {
             o = std::make_shared<Object>(ObjType::Mutant);
             o->signal = state;
             break;
-        case 4: {  // QueueObject: R12, the packet-carrying port type so NtRemoveIoCompletion/PostIoCompletion accept it
-            // packets live host-side, and the port's SignalState must equal its packet count (a Wait on a
-            // signalled port with no packet would never block), so it starts empty; entries the guest
-            // linked into its own KQUEUE list cannot be carried over
-            if (state) LOG_FIRST(8, "objects: guest queue at %08X built with %d entries, starting empty", guest, state);
-            o = NewIoCompletion(R32(guest + 0x1C));
-            break;
-        }
         case 5:
             o = std::make_shared<Object>(ObjType::Semaphore);
             o->signal = state;
@@ -130,21 +167,11 @@ ObjectRef FromPointer(uint32_t guest) {
     Stamp(guest, serial);
     return o;
 }
+
 ObjectRef FindNamed(const std::string& name) {
     std::lock_guard<std::mutex> lock(g_names_lock);
     auto it = g_names.find(name);
-    if (it != g_names.end())
-        if (ObjectRef found = it->second.lock()) return found;
-    // the object namespace is case-insensitive (OBJ_CASE_INSENSITIVE): fall back to a folded match
-    auto fold = [](std::string s) {
-        for (char& c : s) c = char(std::toupper(uint8_t(c)));
-        return s;
-    };
-    std::string want = fold(name);
-    for (auto& [key, weak] : g_names)
-        if (fold(key) == want)
-            if (ObjectRef found = weak.lock()) return found;
-    return nullptr;
+    return it == g_names.end() ? nullptr : it->second.lock();
 }
 
 void AddNamed(const std::string& name, ObjectRef obj) {
@@ -198,20 +225,12 @@ int64_t Now100ns() {
     return t / 100 + 116444736000000000ll;
 }
 
-// D13: a span multiplied unchecked wraps a far-future wait (due == INT64_MIN, or anything beyond ~292
-// years) into the past and times out at once; saturate the deadline at INT64_MAX instead
-static int64_t AddSpan100(int64_t now, int64_t span_100ns) {
-    if (span_100ns <= 0) return now;
-    if (span_100ns > (INT64_MAX - now) / 100) return INT64_MAX;
-    return now + span_100ns * 100;
-}
-
 int64_t ToDeadline(int64_t due) {
     using namespace std::chrono;
     int64_t now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
-    // negative due is relative, positive is absolute system time
-    if (due < 0) return AddSpan100(now, due == INT64_MIN ? INT64_MAX : -due);
-    return AddSpan100(now, due - Now100ns());
+    if (due < 0) return now + (-due) * 100;  // negative due is relative, positive is absolute system time
+    int64_t rel = due - Now100ns();
+    return now + std::max<int64_t>(rel, 0) * 100;
 }
 
 static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64_t timeout, bool alertable) {
@@ -221,6 +240,7 @@ static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64
     bool infinite = timeout == INT64_MAX;
     int64_t deadline = infinite ? 0 : ToDeadline(timeout);
     std::unique_lock<std::mutex> lock(g_dispatch);
+    Queued queued{objs};
     for (;;) {
         if (wait_all) {
             bool all = std::all_of(objs.begin(), objs.end(), [&](const ObjectRef& o) { return o && Satisfied(*o, me); });
@@ -242,6 +262,7 @@ static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64
                 pending = !self->apcs.empty();
             }
             if (pending) {
+                queued.Remove();
                 lock.unlock();
                 RunApcs(*self);
                 return kUserApc;
@@ -250,10 +271,12 @@ static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64
         if (!infinite) {
             int64_t now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
             if (now >= deadline) return kTimeout;
+            if (!queued.on) queued.Add();
             // bounded so alertable waits notice new APCs
-            g_cv.wait_for(lock, nanoseconds(std::min<int64_t>(deadline - now, 50000000)));
+            queued.w.cv.wait_for(lock, nanoseconds(std::min<int64_t>(deadline - now, 50000000)));
         } else {
-            g_cv.wait_for(lock, milliseconds(50));
+            if (!queued.on) queued.Add();
+            queued.w.cv.wait_for(lock, milliseconds(50));
         }
     }
 }
@@ -269,7 +292,7 @@ int32_t SetEvent(Object& o) {
     std::lock_guard<std::mutex> lock(g_dispatch);
     int32_t old = o.signal;
     SetSignal(o, 1);
-    g_cv.notify_all();
+    Wake(o);
     return old;
 }
 
@@ -285,7 +308,7 @@ int32_t PulseEvent(Object& o) {
     std::lock_guard<std::mutex> lock(g_dispatch);
     int32_t old = o.signal;
     SetSignal(o, 1);
-    g_cv.notify_all();
+    Wake(o);
     return old;
 }
 
@@ -298,7 +321,7 @@ int32_t ReleaseSemaphore(Object& o, int32_t count, uint32_t& status) {
     }
     SetSignal(o, old + count);
     status = kSuccess;
-    g_cv.notify_all();
+    Wake(o);
     return old;
 }
 
@@ -313,7 +336,7 @@ int32_t ReleaseMutant(Object& o, uint32_t& status) {
     if (--o.recursion == 0) {
         o.owner = 0;
         SetSignal(o, 1);
-        g_cv.notify_all();
+        Wake(o);
     }
     status = kSuccess;
     return old;
@@ -360,7 +383,10 @@ void RunDpcs(X86Context& ctx) {
         uint32_t dpc = d[0];
         G<uint8_t>(dpc + 2) = 0;  // Inserted
         uint32_t routine = R32(dpc + 0x0C), context = R32(dpc + 0x10);  // KDPC.DeferredRoutine and DeferredContext
-        if (routine) CallGuest(ctx, routine, {dpc, context, d[1], d[2]});
+        if (routine) {
+            AtDispatchLevel dispatch;
+            CallGuest(ctx, routine, {dpc, context, d[1], d[2]});
+        }
     }
 }
 
@@ -387,8 +413,7 @@ static void TimerLoop() {
         int64_t now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
         TimerEntry e = g_timers.top();
         if (e.deadline > now) {
-            // D13: a saturated deadline would overflow wait_for's own now + span; the cv is notified on every new timer
-            g_timer_cv.wait_for(lock, nanoseconds(std::min<int64_t>(e.deadline - now, 3600ll * 1000000000ll)));
+            g_timer_cv.wait_for(lock, nanoseconds(e.deadline - now));
             continue;
         }
         g_timers.pop();
@@ -397,7 +422,7 @@ static void TimerLoop() {
         {
             std::lock_guard<std::mutex> dl(g_dispatch);
             SetSignal(*e.timer, 1);
-            g_cv.notify_all();
+            Wake(*e.timer);
         }
         if (e.dpc) QueueDpc(e.dpc, uint32_t(Now100ns()), uint32_t(Now100ns() >> 32));
         if (auto t = e.apc_thread.lock(); t && e.apc_routine)

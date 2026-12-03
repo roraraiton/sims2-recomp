@@ -8,22 +8,13 @@
 #include <windows.h>
 #include <xaudio2.h>
 
-#include <cstdlib>
-#include <cstring>
 #include <thread>
 #include <vector>
-#include <algorithm>
-#include <atomic>
-#include <cmath>
+
 #include "audio/audio.h"
 #include "core/log.h"
 
 namespace audio {
-
-// Host-side proof counters: what actually reached XAudio2, and the mixed
-// output's peak since the last periodic log line.
-static std::atomic<uint64_t> g_submitted{0}, g_rendered{0};
-static std::atomic<float> g_peak{0.0f};
 
 void StartOutput(std::function<void(float*, uint32_t)> render) {
     std::thread([render] {
@@ -38,49 +29,39 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
         wf.wBitsPerSample = 32;
         wf.nBlockAlign = 8;
         wf.nAvgBytesPerSec = kRate * 8;
-        if (FAILED(XAudio2Create(&xa, 0, XAUDIO2_DEFAULT_PROCESSOR)) || FAILED(xa->CreateMasteringVoice(&master)) ||
-            FAILED(xa->CreateSourceVoice(&voice, &wf))) {
-            LOGE("audio: XAudio2 unavailable, no sound");
+        HRESULT hr = XAudio2Create(&xa, 0, XAUDIO2_DEFAULT_PROCESSOR);
+        if (SUCCEEDED(hr)) hr = xa->CreateMasteringVoice(&master);
+        if (SUCCEEDED(hr)) hr = xa->CreateSourceVoice(&voice, &wf);
+        if (FAILED(hr)) {
+            LOGE("audio: XAudio2 unavailable (%08X), no sound", unsigned(hr));
             return;
         }
-        LOGI("audio: mastering voice ok, source voice %u Hz %u ch IEEE float", kRate, 2u);
-        // XBE_MUTE silences the output for automated runs on the owner's desktop. It turns the
-        // mastering voice down and nothing else: the mixer still renders every voice, so the
-        // guest's sound state and timing are exactly what they are in a normal run, and the
-        // Windows mixer is never touched. Unset, the game is audible - that is the shipping
-        // behaviour and this must never default on.
-        if (const char* m = std::getenv("XBE_MUTE"); m && m[0] && std::strcmp(m, "0") != 0) {
-            master->SetVolume(0.0f);
-            LOGI("audio: XBE_MUTE, output silenced");
-        }
         voice->Start();
-        constexpr uint32_t kFrames = kRate / 100, kSlots = 4;
+        constexpr uint32_t kFrames = kRate / 100;
+        constexpr uint32_t kMinQueued = 3;
+        constexpr uint32_t kMaxQueued = 10;
+        // one slot more than can be queued, so the one rendered is never one XAudio2 still reads
+        constexpr uint32_t kSlots = kMaxQueued + 1;
         std::vector<float> bufs(kSlots * kFrames * 2);
+        uint32_t depth = kMinQueued;
         for (uint32_t n = 0;;) {
             XAUDIO2_VOICE_STATE st;
             voice->GetState(&st, XAUDIO2_VOICE_NOSAMPLESPLAYED);
-            if (st.BuffersQueued >= 3) {
+            // a starved voice crackles: queue one buffer more each time, up to kMaxQueued
+            if (n && !st.BuffersQueued && depth < kMaxQueued) {
+                depth++;
+                LOGI("audio: output starved, queueing %u ms", depth * 10);
+            }
+            if (st.BuffersQueued >= depth) {
                 Sleep(2);
                 continue;
             }
             float* b = &bufs[(n % kSlots) * kFrames * 2];
             render(b, kFrames);
-            g_rendered.fetch_add(1, std::memory_order_relaxed);
-            float peak = 0.0f;
-            for (uint32_t i = 0; i < kFrames * 2; i++) peak = std::max(peak, std::fabs(b[i]));
-            float prev = g_peak.load(std::memory_order_relaxed);
-            while (peak > prev && !g_peak.compare_exchange_weak(prev, peak, std::memory_order_relaxed)) {
-            }
             XAUDIO2_BUFFER xb{};
             xb.AudioBytes = kFrames * 8;
             xb.pAudioData = reinterpret_cast<const BYTE*>(b);
             voice->SubmitSourceBuffer(&xb);
-            uint64_t sub = g_submitted.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (sub % 500 == 0) {
-                float pk = g_peak.exchange(0.0f, std::memory_order_relaxed);
-                LOGI("audio: xaudio2 submitted=%llu rendered=%llu queued=%u peak=%.4f", (unsigned long long)sub,
-                     (unsigned long long)g_rendered.load(std::memory_order_relaxed), st.BuffersQueued, pk);
-            }
             n++;  // only a submitted buffer takes a slot, XAudio2 still reads the queued ones
         }
     }).detach();
