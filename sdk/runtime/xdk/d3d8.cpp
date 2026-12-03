@@ -1283,27 +1283,45 @@ HLE_STDCALL(D3DDevice_SetVertexShader, 1) {
     return 0;
 }
 
+static void TracePanelConstant(X86Context& ctx, uint32_t reg, uint32_t count, uint32_t src) {
+    if (reg > 150 || reg + count <= 150 || g_state.vs_handle != 0xB110DD11) return;
+    static bool collapsed = false, expanded = false;
+    float bottom = g_state.vsc[150][3];
+    bool small = bottom >= 60 && bottom <= 90;
+    bool full = bottom >= 390 && bottom <= 410;
+    if ((small && !collapsed) || (full && !expanded)) {
+        (small ? collapsed : expanded) = true;
+        LOGE("ui panel c54 source=%08X reg=%u count=%u bottom=%g shader=%08X", src, reg, count, bottom,
+             g_state.vs_handle);
+        LogGuestStack(ctx, 48);
+    }
+}
+
 HLE_FASTCALL(D3DDevice_SetVertexShaderConstant1Fast, 0) {
     uint32_t reg = a[0];
     if (reg < 192) std::memcpy(g_state.vsc[reg].data(), HostPtr(a[1]), 16);
+    TracePanelConstant(ctx, reg, 1, a[1]);
     return 0;
 }
 
 HLE_FASTCALL(D3DDevice_SetVertexShaderConstant1, 0) {
     uint32_t reg = a[0];
     if (reg < 192) std::memcpy(g_state.vsc[reg].data(), HostPtr(a[1]), 16);
+    TracePanelConstant(ctx, reg, 1, a[1]);
     return 0;
 }
 
 HLE_FASTCALL(D3DDevice_SetVertexShaderConstant4, 0) {
     uint32_t reg = a[0], src = a[1];
     for (uint32_t i = 0; i < 4 && reg + i < 192; i++) std::memcpy(g_state.vsc[reg + i].data(), HostPtr(src + i * 16), 16);
+    TracePanelConstant(ctx, reg, 4, src);
     return 0;
 }
 
 HLE_FASTCALL(D3DDevice_SetVertexShaderConstantNotInlineFast, 1) {
     uint32_t reg = a[0], src = a[1], dwords = a[2];
     for (uint32_t i = 0; i < dwords / 4 && reg + i < 192; i++) std::memcpy(g_state.vsc[reg + i].data(), HostPtr(src + i * 16), 16);
+    TracePanelConstant(ctx, reg, dwords / 4, src);
     return 0;
 }
 
@@ -1756,7 +1774,7 @@ uint32_t g_constant_register = 0;
 uint32_t g_constant_component = 0;
 
 // a constant load or data method updates the vertex constants; false for any other method
-bool ApplyConstant(uint32_t m, uint32_t v) {
+bool ApplyConstant(uint32_t m, uint32_t v, uint32_t source) {
     if (m == kConstantLoad) {
         g_constant_register = v;
         g_constant_component = 0;
@@ -1765,6 +1783,17 @@ bool ApplyConstant(uint32_t m, uint32_t v) {
     if (m < kConstantData || m >= kConstantDataEnd) return false;
     if (g_constant_register < kConstantRegisters) {
         std::memcpy(&g_state.vsc[g_constant_register][g_constant_component], &v, 4);
+        if (g_constant_register == 150 && g_constant_component == 3 && g_state.vs_handle == 0xB110DD11) {
+            static bool collapsed = false, expanded = false;
+            float bottom = g_state.vsc[150][3];
+            bool small = bottom >= 60 && bottom <= 90;
+            bool full = bottom >= 390 && bottom <= 410;
+            if ((small && !collapsed) || (full && !expanded)) {
+                (small ? collapsed : expanded) = true;
+                LOGE("ui push c54 source=%08X bottom=%g shader=%08X", source, bottom, g_state.vs_handle);
+                if (Thread* thread = Current(); thread && thread->ctx) LogGuestStack(*thread->ctx, 48);
+            }
+        }
     }
     if (++g_constant_component == 4) {
         g_constant_component = 0;
@@ -1850,7 +1879,7 @@ void Walk(uint32_t end) {
             // reach the API entry point the host replaces
             ApplyPalette(m, v);
             ApplyTextureSwitch(m, v);
-            if (!ApplyConstant(m, v) && !ApplyProgram(m, v) && !ApplyImmediate(m, v)) g_state.simple[m >> 2] = v;
+            if (!ApplyConstant(m, v, p) && !ApplyProgram(m, v) && !ApplyImmediate(m, v)) g_state.simple[m >> 2] = v;
         }
     }
     g_walk = end;
@@ -2032,7 +2061,7 @@ static void RunCommands(uint32_t begin, uint32_t end) {
                 if (prim) pushed::g_indices.push_back(uint16_t(v));
             } else if (m >= kDrawArrays && m < kInlineArray) {
                 if (prim) pushed::g_ranges.push_back({v & 0xFFFFFF, (v >> 24) + 1});
-            } else if (!ApplyConstant(m, v) && !ApplyProgram(m, v) && !ApplyImmediate(m, v) &&
+            } else if (!ApplyConstant(m, v, p) && !ApplyProgram(m, v) && !ApplyImmediate(m, v) &&
                        m >> 2 < g_state.simple.size()) {
                 g_state.simple[m >> 2] = v;
             }

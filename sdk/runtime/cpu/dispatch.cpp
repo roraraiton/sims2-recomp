@@ -141,6 +141,17 @@ uint32_t KernelThunkAddress(uint32_t ordinal) { return kKernelThunkBase + ordina
 
 void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target) {
     ctx.last_icall = target;
+    // The world update list can retain an object whose update callback has been
+    // cleared while a save is in progress. This call ignores the return value;
+    // skip only that null callback, balancing its return address and one argument.
+    if (target == 0 && kernel::R32(ctx.esp) == 0x001B052E) {
+        static uint32_t skipped = 0;
+        if (skipped++ < 16)
+            LOGE("skipping null world update callback: object=%08X vtable=%08X index=%08X",
+                 ctx.ecx, ctx.edx, ctx.esi);
+        ctx.esp += 8;
+        return;
+    }
     if (target >= g_lo && target < g_hi && g_continuation[target - g_lo]) throw X86Resume{target, ctx.esp};
     if (X86Func* f = dispatch::Find(target)) {
         f(ctx, base);

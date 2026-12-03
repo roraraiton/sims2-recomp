@@ -1,9 +1,12 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "core/log.h"
@@ -358,13 +361,20 @@ uint32_t AllocContiguous(uint32_t size, uint32_t lowest, uint32_t highest, uint3
     }
     Commit(a, size);
     std::memset(g_base + a, 0, size);
+    if (size >= 0x4000) LOGE("dbg contig alloc %08X..%08X size=%X caller=%p", a, a + size, size, __builtin_return_address(0));
     return a;
 }
 
 void FreeContiguous(uint32_t va) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     uint32_t size;
-    if (g_contig.Free(va, &size)) Decommit(va, size);
+    uint32_t known = g_contig.SizeOf(va);
+    if (g_contig.Free(va, &size)) {
+        if (size >= 0x4000) LOGE("dbg contig free %08X size=%X caller=%p", va, size, __builtin_return_address(0));
+        Decommit(va, size);
+    } else if (known) {
+        LOGE("dbg contig free %08X (unknown)", va);
+    }
 }
 
 uint32_t AllocSystem(uint32_t size, uint32_t align) {
@@ -376,11 +386,16 @@ uint32_t AllocSystem(uint32_t size, uint32_t align) {
     if (!a) return 0;
     Commit(a, size);
     std::memset(g_base + a, 0, size);
+    // dbg: watch the block that holds 0xB1105A24 / 0xB1105A40
+    if (a < 0xB1106000u && a + size > 0xB1105000u)
+        LOGE("dbg sysalloc %08X..%08X size=%X align=%X caller=%p", a, a + size, size, align, __builtin_return_address(0));
     return a;
 }
 
 void FreeSystem(uint32_t va) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (va >= 0xB1100000u && va < 0xB1110000u)
+        LOGE("dbg sysfree %08X size=%X caller=%p", va, g_system.SizeOf(va), __builtin_return_address(0));
     g_system.Free(va);
 }
 
@@ -424,6 +439,35 @@ uint32_t VirtualFromPhysical(uint32_t pa) {
     return pa;
 }
 
+// A render target can outlive its guest backing allocation. Never copy GPU readback over a guest
+// dlmalloc free chunk: doing so destroys allocator links and the next allocation faults.
+bool OverlapsGuestHeapFreeRange(uint32_t va, uint32_t size) {
+    if (!size || !g_base) return false;
+    uint64_t end = uint64_t(va) + size;
+    auto read = [&](uint32_t address) {
+        uint32_t value;
+        std::memcpy(&value, g_base + address, sizeof(value));
+        return value;
+    };
+    // mstate 0x3F2110 has 128 circular bins at +0x2C, eight bytes per sentinel.
+    for (uint32_t i = 0; i < 128; i++) {
+        uint32_t sentinel = 0x3F2110u + 0x2Cu + i * 8;
+        uint32_t node = read(sentinel + 8);
+        for (uint32_t n = 0; node != sentinel && n < 65536; n++) {
+            if (node < kContiguousBase || node >= kContiguousBase + kPhysicalSize || (node & 7)) break;
+            // A readback can cross a free chunk even when its header is outside the range.
+            uint32_t chunk_size = read(node + 4) & ~7u;
+            if (chunk_size < 16 || chunk_size > kPhysicalSize) break;
+            uint64_t chunk_begin = node;
+            if (uint64_t(va) < chunk_begin + chunk_size && chunk_begin < end) return true;
+            uint32_t next = read(node + 8);
+            if (next == node) break;
+            node = next;
+        }
+    }
+    return false;
+}
+
 Stats Query() {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Stats s{};
@@ -440,3 +484,85 @@ Stats Query() {
 }
 
 }  // namespace mem
+
+namespace mem {
+#ifndef _WIN32
+namespace {
+std::atomic<uint32_t> g_guard_page{0};
+std::atomic<uint32_t> g_watched_chunk{0};
+std::atomic<bool> g_watch_started{false};
+
+uint32_t ReadGuest(uint32_t va) {
+    uint32_t v;
+    std::memcpy(&v, g_base + va, 4);
+    return v;
+}
+}  // namespace
+
+uint32_t GuardedPage() { return g_guard_page.load(); }
+
+void GuardOff() {
+    uint32_t page = g_guard_page.exchange(0);
+    if (page && g_base) mprotect(g_base + page, kPage, PROT_READ | PROT_WRITE);
+}
+
+uint32_t WatchedChunk() { return g_watched_chunk.load(); }
+
+// Follow the current guest free-list head. Small-bin headers matter too: user data can overwrite them before the
+// allocator next reaches the chunk.
+void StartHeapWatch() {
+    bool expected = false;
+    if (!g_watch_started.compare_exchange_strong(expected, true)) return;
+    std::thread([] {
+        uint32_t last = 0, last_hdr[8] = {};
+        int logs = 0, hits = 0;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            if (!g_base) continue;
+            uint32_t chunk = ReadGuest(0x3F214Cu);
+            if (chunk < kContiguousBase || chunk >= kContiguousBase + kPhysicalSize || (chunk & 3)) {
+                last = 0;
+                continue;
+            }
+            uint32_t hdr[8];
+            for (int i = 0; i < 8; i++) hdr[i] = ReadGuest(chunk + uint32_t(i) * 4);
+            if (chunk != last || std::memcmp(hdr, last_hdr, sizeof hdr) != 0) {
+                if (logs++ < 6000)
+                    LOGE("dbg heap head=%08X hdr %08X %08X %08X %08X %08X %08X %08X %08X", chunk, hdr[0], hdr[1], hdr[2],
+                         hdr[3], hdr[4], hdr[5], hdr[6], hdr[7]);
+                last = chunk;
+                std::memcpy(last_hdr, hdr, sizeof hdr);
+            }
+            g_watched_chunk = chunk;
+            uint32_t size = hdr[1] & ~7u;
+            bool sane = size >= 0x10 && size < 0x04000000u &&
+                        (hdr[2] == 0x3F2144u || (hdr[2] >= kContiguousBase && hdr[2] < kContiguousBase + kPhysicalSize));
+            uint32_t page = chunk & ~(kPage - 1);
+            uint32_t guarded = g_guard_page.load();
+            if (!sane) {
+                if (guarded) GuardOff();
+            } else if (guarded != page) {
+                if (guarded) GuardOff();
+                if (hits < 2000 && mprotect(g_base + page, kPage, PROT_READ) == 0) {
+                    g_guard_page = page;
+                    hits++;
+                    if (hits <= 500) LOGE("dbg heap watch armed page=%08X chunk=%08X size=%08X hit=%d", page, chunk, size, hits);
+                }
+            }
+        }
+    }).detach();
+}
+#else
+uint32_t GuardedPage() { return 0; }
+void GuardOff() {}
+uint32_t WatchedChunk() { return 0; }
+void StartHeapWatch() {}
+#endif
+}  // namespace mem
+
+namespace kernel {
+// diagnostic: reports host writes into the menu slot table
+__attribute__((noinline)) void DbgSlotWrite(uint32_t va, uint32_t v) {
+    LOGW("dbg slotwrite va=%08X v=%08X caller=%p", va, v, __builtin_return_address(0));
+}
+}  // namespace kernel

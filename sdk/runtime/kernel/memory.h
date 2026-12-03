@@ -47,6 +47,14 @@ void FreeStack(uint32_t top);
 
 uint32_t PhysicalFromVirtual(uint32_t va);
 uint32_t VirtualFromPhysical(uint32_t pa);
+bool OverlapsGuestHeapFreeRange(uint32_t va, uint32_t size);
+
+// diagnostic: guard the page holding the guest heap's large free chunk, so the first foreign write
+// faults and the crash handler reports the guest instruction that made it
+void StartHeapWatch();
+uint32_t GuardedPage();
+void GuardOff();
+uint32_t WatchedChunk();
 
 struct Stats {
     uint32_t total_pages, available_pages, virtual_committed, contiguous_used, system_used;

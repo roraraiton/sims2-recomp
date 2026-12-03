@@ -692,16 +692,19 @@ Voice* Find(uint32_t obj) {
     return it == g_voices.end() ? nullptr : &it->second;
 }
 
-uint32_t NewBuffer(uint32_t desc, uint32_t out) {
+uint32_t NewBuffer(uint32_t desc, uint32_t out, uint32_t ret) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Start();
     uint32_t obj = mem::AllocSystem(0x40);
+    LOGE("dbg NewBuffer desc=%08X out=%08X obj=%08X ret=%08X", desc, out, obj, ret);
     std::memset(HostPtr(obj), 0, 0x40);
     Voice& v = g_voices[obj];
     v.obj = obj;
     uint32_t flags = R32(desc + 4), bytes = R32(desc + 8);  // DSBUFFERDESC: size, flags, bytes, format, mix bins
     ReadFormat(v, R32(desc + 12));
     SetBins(v, R32(desc + 16));
+    LOGE("dbg NewBuffer desc=%08X size=%08X flags=%08X bytes=%08X fmt=%08X tag=%X ch=%u rate=%u align=%u bits=%u", desc, R32(desc),
+         flags, bytes, R32(desc + 12), v.tag, v.channels, v.rate, v.align, v.bits);
     v.is3d = flags & 0x10;  // DSBCAPS_CTRL3D
     v.headroom = DefaultHeadroom(flags);
     if (bytes) {
@@ -952,8 +955,8 @@ HLE_STDCALL(IDirectSound_GetOutputLevels, 3) {
 
 // buffers
 
-HLE_STDCALL(DirectSoundCreateBuffer, 2) { return NewBuffer(a[0], a[1]); }
-HLE_STDCALL(IDirectSound_CreateSoundBuffer, 4) { return NewBuffer(a[1], a[2]); }
+HLE_STDCALL(DirectSoundCreateBuffer, 2) { return NewBuffer(a[0], a[1], R32(ctx.esp)); }
+HLE_STDCALL(IDirectSound_CreateSoundBuffer, 4) { return NewBuffer(a[1], a[2], R32(ctx.esp)); }
 
 #define BUFFER(name, nargs)                                 \
     static uint32_t buf_##name(Voice& v, const Args& a);    \
@@ -1066,7 +1069,7 @@ BUFFER(SetFrequency, 2) {
 
 // B005A (0x1F1C53) is IDirectSoundBuffer_PlayEx(this, time low, time high, flags): its voice call takes the time and
 // flags where Play's takes the flags (StopEx against Stop). Played at once, the flags as Play's.
-HLE_STDCALL(DSound_B005A, 4) {
+HLE_STDCALL(IDirectSoundBuffer_PlayEx, 4) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Voice* v = Find(a[0]);
     return v ? buf_Play(*v, a) : 0x80004005u;

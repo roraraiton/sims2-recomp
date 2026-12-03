@@ -64,7 +64,13 @@ inline uint32_t R32(uint32_t va) {
     std::memcpy(&v, g_base + va, 4);
     return v;
 }
-inline void W32(uint32_t va, uint32_t v) { std::memcpy(g_base + va, &v, 4); }
+// diagnostic: reports host writes into the menu slot table
+void DbgSlotWrite(uint32_t va, uint32_t v);
+inline void W32(uint32_t va, uint32_t v) {
+    if (va >= 0x3B7000u && va < 0x3B8000u) DbgSlotWrite(va, v);
+    if ((va & 0xFFFFF000u) == 0x8152C000u) DbgSlotWrite(va, v);
+    std::memcpy(g_base + va, &v, 4);
+}
 inline uint16_t R16(uint32_t va) {
     uint16_t v;
     std::memcpy(&v, g_base + va, 2);
