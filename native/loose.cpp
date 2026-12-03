@@ -1,6 +1,6 @@
 // A controller Android hands over without its device: some phones' game services take a DualShock and pass its
 // buttons and sticks on as a virtual device, which SDL takes for no controller. Its input then never reaches the game,
-// and the on-screen controls never give way to it. PES5Activity sends those events here as Android's key codes and
+// and the on-screen controls never give way to it. Sims2Activity sends those events here as Android's key codes and
 // axes; they play port 0, over whatever SDL read.
 #include <algorithm>
 #include <cmath>
@@ -95,8 +95,8 @@ void Release() {
 
 }  // namespace loose
 
-// PES5Activity: the loose controller's buttons, sticks and triggers, and its letting go when the app loses the focus
-extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_pes5_PES5Activity_nativeLooseKey(JNIEnv*, jclass, jint code,
+// Sims2Activity: the loose controller's buttons, sticks and triggers, and its letting go when the app loses the focus
+extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_sims2_Sims2Activity_nativeLooseKey(JNIEnv*, jclass, jint code,
                                                                                      jboolean down) {
     int bit, analog;
     LooseKey(code, bit, analog);
@@ -107,7 +107,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_pes5_PES5Activity_nativeL
     if (analog >= 0) g_loose.analog[analog] = down ? 0xFF : 0;
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_pes5_PES5Activity_nativeLooseAxes(JNIEnv*, jclass, jfloat lx,
+extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_sims2_Sims2Activity_nativeLooseAxes(JNIEnv*, jclass, jfloat lx,
                                                                                       jfloat ly, jfloat rx, jfloat ry,
                                                                                       jfloat lt, jfloat rt, jfloat hx,
                                                                                       jfloat hy) {
@@ -117,6 +117,6 @@ extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_pes5_PES5Activity_nativeL
     g_loose.lt = lt, g_loose.rt = rt, g_loose.hx = hx, g_loose.hy = hy;
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_pes5_PES5Activity_nativeLooseRelease(JNIEnv*, jclass) {
+extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_sims2_Sims2Activity_nativeLooseRelease(JNIEnv*, jclass) {
     loose::Release();
 }

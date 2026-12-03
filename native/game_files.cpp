@@ -22,19 +22,19 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// where a player's copy is looked for: a PES5 folder at the top of the phone's storage and of each card, and the
+// where a player's copy is looked for: a Sims2 folder at the top of the phone's storage and of each card, and the
 // app's own assets folder. The caller passes that last one, so this never needs SDL: the game gives ExeDir()/assets,
 // the launcher gives the files dir Android handed it, before SDL is up.
 std::vector<fs::path> Candidates(const fs::path& own_assets) {
     std::vector<fs::path> out = {
-        "/storage/emulated/0/PES5",
-        "/storage/emulated/0/Android/data/com.datfooldive.pes5/files/assets",
-        "/sdcard/PES5",
+        "/storage/emulated/0/Sims2",
+        "/storage/emulated/0/Android/data/com.datfooldive.sims2/files/assets",
+        "/sdcard/Sims2",
     };
     std::error_code ec;
     for (auto& e : fs::directory_iterator("/storage", ec))
         if (e.is_directory(ec) && e.path().filename() != "emulated" && e.path().filename() != "self")
-            out.push_back(e.path() / "PES5");
+            out.push_back(e.path() / "Sims2");
     out.push_back(own_assets);
     return out;
 }
@@ -177,7 +177,7 @@ bool FindGame(GameFiles& game) {
     }
 
     if (other_name.empty()) {
-        ShowError(L"Put the game in a PES5 folder at the top of the phone's storage: its files, or the disc image "
+        ShowError(L"Put the game in a Sims2 folder at the top of the phone's storage: its files, or the disc image "
                   L"(.iso). See the log in the app's files folder.");
         return false;
     }

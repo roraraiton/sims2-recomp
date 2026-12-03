@@ -41,7 +41,7 @@ std::string g_probe_path;
 // NotFound 0, Extracted 1, Iso 2, WrongRelease 3: the ordinal of app::Probe. filesDir is the app's own files folder,
 // so the probe reaches the same verdict the game would without SDL (the game's own assets live in filesDir/assets).
 extern "C" JNIEXPORT jint JNICALL
-Java_com_datfooldive_pes5_LauncherActivity_nativeProbeGame(JNIEnv* env, jclass, jstring jdir) {
+Java_com_datfooldive_sims2_LauncherActivity_nativeProbeGame(JNIEnv* env, jclass, jstring jdir) {
     const char* dir = env->GetStringUTFChars(jdir, nullptr);
     std::filesystem::path own_assets = std::filesystem::path(dir ? dir : "") / "assets";
     if (dir) env->ReleaseStringUTFChars(jdir, dir);
@@ -50,14 +50,14 @@ Java_com_datfooldive_pes5_LauncherActivity_nativeProbeGame(JNIEnv* env, jclass, 
     return static_cast<jint>(r.status);
 }
 
-extern "C" JNIEXPORT jstring JNICALL Java_com_datfooldive_pes5_LauncherActivity_nativeProbePath(JNIEnv* env, jclass) {
+extern "C" JNIEXPORT jstring JNICALL Java_com_datfooldive_sims2_LauncherActivity_nativeProbePath(JNIEnv* env, jclass) {
     return env->NewStringUTF(g_probe_path.c_str());
 }
 
 // the curated values the game would boot with, defaults where the file or a key is absent (as WriteDefaultSettings and
 // the options' own defaults)
 extern "C" JNIEXPORT jintArray JNICALL
-Java_com_datfooldive_pes5_LauncherActivity_nativeLauncherGetSettings(JNIEnv* env, jclass, jstring jdir) {
+Java_com_datfooldive_sims2_LauncherActivity_nativeLauncherGetSettings(JNIEnv* env, jclass, jstring jdir) {
     int render = 67, frameRate = 0, aspect = 0;
     bool vsync = true, smaa = false;
     int msaa = 0;
@@ -84,7 +84,7 @@ Java_com_datfooldive_pes5_LauncherActivity_nativeLauncherGetSettings(JNIEnv* env
 
 // the curated values into settings.toml, every other key and the controls-layout table left as they were
 extern "C" JNIEXPORT void JNICALL
-Java_com_datfooldive_pes5_LauncherActivity_nativeLauncherSetSettings(JNIEnv* env, jclass, jstring jdir,
+Java_com_datfooldive_sims2_LauncherActivity_nativeLauncherSetSettings(JNIEnv* env, jclass, jstring jdir,
                                                                      jintArray jvals) {
     if (env->GetArrayLength(jvals) < kCuratedCount) return;
     jint v[kCuratedCount];

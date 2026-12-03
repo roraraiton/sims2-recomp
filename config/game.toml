@@ -6,6 +6,7 @@ title = 0x4541038B
 entry = 0x21BF66
 xdk = 5849
 out = "generated/game"
+library = "Sims2.dll"
 partitions = 64
 code_sections = [".text", "D3D", "XGRPH", "DSOUND", "XMV", "XPP"]
 

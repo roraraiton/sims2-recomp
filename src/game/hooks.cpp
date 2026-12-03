@@ -30,9 +30,219 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 #include "cpu/x86_ops.h"
+#include "kernel/kernel.h"
 #include "xdk/hle.h"
+
+namespace {
+struct WorldFrameTrace {
+    uint32_t manager;
+    uint32_t thread;
+};
+std::mutex g_world_trace_lock;
+std::vector<WorldFrameTrace> g_world_frames;
+std::atomic<unsigned> g_world_overlap_reports{0};
+std::atomic<unsigned> g_loader_pause_reports{0};
+std::atomic<unsigned> g_loader_job_reports{0};
+
+uint32_t GuestThreadId() {
+    auto* thread = kernel::Current();
+    return thread ? thread->id : 0;
+}
+
+struct TraceWorldFrame {
+    WorldFrameTrace frame;
+    explicit TraceWorldFrame(uint32_t manager) : frame{manager, GuestThreadId()} {
+        std::lock_guard<std::mutex> lock(g_world_trace_lock);
+        g_world_frames.push_back(frame);
+    }
+    ~TraceWorldFrame() {
+        std::lock_guard<std::mutex> lock(g_world_trace_lock);
+        for (auto it = g_world_frames.end(); it != g_world_frames.begin();) {
+            --it;
+            if (it->manager == frame.manager && it->thread == frame.thread) {
+                g_world_frames.erase(it);
+                break;
+            }
+        }
+    }
+};
+}  // namespace
+
+X86_FUNC(__imp__sub_001AF7F0);
+X86_FUNC(sub_001AF7F0) {
+    TraceWorldFrame frame(X86_MEM32(ctx.esp + 4));
+    __imp__sub_001AF7F0(ctx, base);
+}
+
+X86_FUNC(__imp__sub_001AF040);
+X86_FUNC(sub_001AF040) {
+    const uint32_t manager = X86_MEM32(ctx.esp + 4);
+    const uint32_t owner = X86_MEM32(ctx.esp + 8);
+    const uint32_t thread = GuestThreadId();
+    uint32_t frame_thread = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_world_trace_lock);
+        for (const auto& frame : g_world_frames)
+            if (frame.manager == manager && frame.thread != thread) {
+                frame_thread = frame.thread;
+                break;
+            }
+    }
+    if (frame_thread && g_world_overlap_reports.fetch_add(1, std::memory_order_relaxed) < 12) {
+        LOGE("world removal overlaps frame manager=%08X owner=%08X remove_thread=%X frame_thread=%X caller=%08X",
+             manager, owner, thread, frame_thread, X86_MEM32(ctx.esp));
+        kernel::LogGuestStack(ctx, 96);
+    }
+    __imp__sub_001AF040(ctx, base);
+}
+
+// The application's screen transition pauses this loader, while the loader
+// checks the pause flag and marks itself busy in separate guest instructions.
+// Log the observed state without changing the guest's pause protocol.
+X86_FUNC(__imp__sub_001D5A90);
+X86_FUNC(sub_001D5A90) {
+    const uint32_t loader = ctx.ecx;
+    const uint32_t busy = X86_MEM8(loader + 0x91);
+    __imp__sub_001D5A90(ctx, base);
+    if (g_loader_pause_reports.fetch_add(1, std::memory_order_relaxed) < 32)
+        LOGE("loader pause loader=%08X busy_before=%u thread=%X", loader, busy, GuestThreadId());
+}
+
+X86_FUNC(__imp__sub_001D7650);
+X86_FUNC(sub_001D7650) {
+    const uint32_t loader = X86_MEM32(ctx.esp + 4);
+    const uint32_t job = X86_MEM32(ctx.esp + 8);
+    if (X86_MEM8(loader + 0x92) && g_loader_job_reports.fetch_add(1, std::memory_order_relaxed) < 12) {
+        LOGE("loader job entered while pause set loader=%08X job=%08X thread=%X", loader, job, GuestThreadId());
+        kernel::LogGuestStack(ctx, 96);
+    }
+    __imp__sub_001D7650(ctx, base);
+}
+
+static thread_local bool g_trace_dialog_reflow = false;
+X86_FUNC(__imp__sub_00254CFC);
+X86_FUNC(sub_00256E7A);
+X86_FUNC(sub_00254CFC) {
+    uint32_t node = ctx.ecx;
+    uint32_t sprite = 0;
+    uint32_t frame = 0;
+    bool replay = false;
+    if (g_trace_dialog_reflow) {
+        sprite = X86_MEM32(node + 0x4C);
+        frame = X86_MEM32(ctx.esp + 4);
+        replay = frame == 1 && X86_MEM32(sprite + 0x18) == frame;
+        LOGE("ui seek node=%08X sprite=%08X current=%d target=%d flags=%08X",
+             ctx.ecx, sprite, int32_t(X86_MEM32(sprite + 0x18)),
+             int32_t(frame), X86_MEM32(sprite + 0x1C));
+    }
+    __imp__sub_00254CFC(ctx, base);
+    if (replay) {
+        // The native seek returns early for the current frame. Queue the same
+        // frame actions it would queue after a successful seek, only while the
+        // load/save dialog's a0 reflow is being processed.
+        const auto saved = ctx;
+        X86_MEM32(sprite + 0x28) = frame;
+        ctx.ecx = X86_MEM32(sprite + 0x0C) + 8;
+        X86_PUSH32(frame);
+        X86_PUSH32(node);
+        X86_PUSH32(0x254DD2u);
+        sub_00256E7A(ctx, base);
+        ctx = saved;
+    }
+}
+
+// Capture the resource state immediately before the deferred draw. The guest
+// register snapshot in the signal handler can lag behind optimized host code.
+X86_FUNC(__imp__sub_000335E0);
+X86_FUNC(sub_000335E0) {
+    const uint32_t owner = ctx.ecx;
+    const uint32_t active = X86_MEM32(owner + 0x118);
+    const uint32_t table = X86_MEM32(owner + 0x110);
+    const int index = int(int8_t(X86_MEM8(owner + 0x33D)));
+    const uint32_t count = X86_MEM32(owner + 0x114);
+    if (active && (!table || index < 0 || uint32_t(index) >= count))
+        LOGE("draw submission invalid resource owner=%08X table=%08X index=%d count=%u frame=%u",
+             owner, table, index, count, X86_MEM32(0x3B8108));
+    __imp__sub_000335E0(ctx, base);
+}
+
+X86_FUNC(__imp__sub_00033A80);
+X86_FUNC(__imp__sub_001A9330);
+X86_FUNC(sub_001A9330) {
+    const uint32_t owner = ctx.esi;
+    const uint32_t before = X86_MEM32(owner + 0x110);
+    __imp__sub_001A9330(ctx, base);
+    const uint32_t after = X86_MEM32(owner + 0x110);
+    if (before != after) {
+        LOGE("draw resource transition owner=%08X table=%08X->%08X active=%08X frame=%u",
+             owner, before, after, X86_MEM32(owner + 0x118), X86_MEM32(0x3B8108));
+    }
+}
+
+X86_FUNC(__imp__sub_001A9940);
+X86_FUNC(sub_001A9940) {
+    const uint32_t owner = X86_MEM32(ctx.esp + 4);
+    __imp__sub_001A9940(ctx, base);
+    LOGE("draw resource initialized owner=%08X table=%08X count=%u frame=%u",
+         owner, X86_MEM32(owner + 0x110), X86_MEM32(owner + 0x114), X86_MEM32(0x3B8108));
+}
+
+X86_FUNC(sub_00033A80) {
+    const uint32_t record = X86_MEM32(ctx.esp + 8);
+    const uint32_t owner = X86_MEM32(record + 0x24);
+    const uint32_t table = X86_MEM32(owner + 0x110);
+    const int index = int(int8_t(X86_MEM8(owner + 0x33D)));
+    const uint32_t count = X86_MEM32(owner + 0x114);
+    if (!table || index < 0 || uint32_t(index) >= count) {
+        LOGE("deferred draw invalid resource owner=%08X table=%08X index=%d count=%u active=%08X frame=%u record=%08X",
+             owner, table, index, count, X86_MEM32(owner + 0x118),
+             X86_MEM32(0x3B8108), record);
+    }
+    __imp__sub_00033A80(ctx, base);
+}
+
+X86_FUNC(__imp__sub_00140D00);
+X86_FUNC(__imp__sub_0001E080);
+X86_FUNC(sub_0001E080) {
+    bool trace = false;
+    if (X86_MEM32(ctx.esp) == 0x109C28) {
+        const char* xml = X86_PTR(const char, X86_MEM32(ctx.esp + 0x18));
+        if (std::strstr(xml, "M2M_swf")) {
+            LOGE("ui reflow target=%08X enabled=%u xml=%s", ctx.eax, X86_MEM8(ctx.eax + 0x350), xml);
+            trace = std::strstr(xml, "<swfAnim>a0</swfAnim>") != nullptr;
+        }
+    }
+    const bool previous = g_trace_dialog_reflow;
+    g_trace_dialog_reflow = previous || trace;
+    __imp__sub_0001E080(ctx, base);
+    g_trace_dialog_reflow = previous;
+}
+
+X86_FUNC(sub_00140D00) {
+    const uint32_t dialog = X86_MEM32(ctx.esp + 4);
+    __imp__sub_00140D00(ctx, base);
+    LOGE("ui layout dialog=%08X kind=%u rows=%u heights=%u/%u", dialog, X86_MEM32(dialog + 0x11C),
+         X86_MEM32(dialog + 0x17C), X86_MEM32(dialog + 0x160), X86_MEM32(dialog + 0x164));
+}
+
+X86_FUNC(__imp__sub_0013E8C0);
+X86_FUNC(sub_0013E8C0) {
+    const uint32_t dialog = ctx.ecx;
+    const char* name = X86_PTR(const char, X86_MEM32(ctx.esp + 4));
+    if (*name >= '0' && *name <= '9') ++name;
+    const bool height = std::strncmp(name, "M2M_swf_boxHeight", 17) == 0;
+    __imp__sub_0013E8C0(ctx, base);
+    static std::atomic<unsigned> reports{0};
+    if (height && reports.fetch_add(1, std::memory_order_relaxed) < 80) {
+        LOGE("ui height dialog=%08X kind=%u rows=%u heights=%u/%u %s => %s", dialog,
+                  X86_MEM32(dialog + 0x11C), X86_MEM32(dialog + 0x17C),
+                  X86_MEM32(dialog + 0x160), X86_MEM32(dialog + 0x164), name, X86_PTR(const char, ctx.eax));
+    }
+}
 
 // the frame step the engine is working with, seconds, published by sub_001C2400 below
 namespace {

@@ -12,13 +12,16 @@
 #include <climits>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <ucontext.h>
 
 #include <imgui.h>
 
@@ -442,7 +445,7 @@ std::filesystem::path GameDir() { return app::g_game_dir; }
 void Toast(const char* text) {
     JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
     if (!env) return;
-    jclass cls = env->FindClass("com/datfooldive/pes5/PES5Activity");
+    jclass cls = env->FindClass("com/datfooldive/sims2/Sims2Activity");
     if (!cls) return;
     jmethodID mid = env->GetStaticMethodID(cls, "showToast", "(Ljava/lang/String;)V");
     if (mid) {
@@ -455,10 +458,106 @@ void Toast(const char* text) {
 
 }  // namespace host
 
+namespace {
+// the guest thread's registers and the return addresses on its stack, to the log: the tombstone only has host frames
+void CrashDiagnostics(int sig, siginfo_t* info, void* uc) {
+    uint32_t guarded = mem::GuardedPage();
+    uint64_t fault = info ? uint64_t(reinterpret_cast<uintptr_t>(info->si_addr)) : 0;
+    uint64_t base = uint64_t(reinterpret_cast<uintptr_t>(kernel::g_base));
+    if (sig == SIGSEGV && guarded && fault >= base + guarded && fault < base + guarded + mem::kPage) {
+        // the heap watch page: report who wrote there, then let the write through
+        LOGE("=== dbg heapwatch write to %08llX watched chunk %08X ===", (unsigned long long)(fault - base),
+             mem::WatchedChunk());
+        if (uc) {
+            auto* u = static_cast<ucontext_t*>(uc);
+            Dl_info di{};
+            if (dladdr(reinterpret_cast<void*>(&CrashDiagnostics), &di) && di.dli_fbase) {
+                uintptr_t b = reinterpret_cast<uintptr_t>(di.dli_fbase);
+                Dl_info sym{};
+                dladdr(reinterpret_cast<void*>(uintptr_t(u->uc_mcontext.pc)), &sym);
+                LOGE("  dbg heapwatch pc+%llX lr+%llX sym=%s last_icall %08X", (unsigned long long)(uintptr_t(u->uc_mcontext.pc) - b),
+                     (unsigned long long)(uintptr_t(u->uc_mcontext.regs[30]) - b), sym.dli_sname ? sym.dli_sname : "?",
+                     kernel::Current() && kernel::Current()->ctx ? kernel::Current()->ctx->last_icall : 0);
+            }
+        }
+        if (kernel::Thread* t = kernel::Current(); t && t->ctx) kernel::LogGuestStack(*t->ctx, 96);
+        logx::Flush();
+        mem::GuardOff();
+        return;
+    }
+    if (kernel::Thread* t = kernel::Current(); t && t->ctx) {
+        uint64_t va = fault;
+        uint64_t g = base;
+        LOGE("=== signal %d at %p, guest %08llX ===", sig, info ? info->si_addr : nullptr, (unsigned long long)(va - g));
+        if (uc) {
+            auto* u = static_cast<ucontext_t*>(uc);
+            LOGE("  host pc %016llx lr %016llx sp %016llx", (unsigned long long)u->uc_mcontext.pc,
+                 (unsigned long long)u->uc_mcontext.regs[30], (unsigned long long)u->uc_mcontext.sp);
+            LOGE("  host x0-x7  %016llX %016llX %016llX %016llX %016llX %016llX %016llX %016llX",
+                 (unsigned long long)u->uc_mcontext.regs[0], (unsigned long long)u->uc_mcontext.regs[1],
+                 (unsigned long long)u->uc_mcontext.regs[2], (unsigned long long)u->uc_mcontext.regs[3],
+                 (unsigned long long)u->uc_mcontext.regs[4], (unsigned long long)u->uc_mcontext.regs[5],
+                 (unsigned long long)u->uc_mcontext.regs[6], (unsigned long long)u->uc_mcontext.regs[7]);
+            LOGE("  host x8-x15 %016llX %016llX %016llX %016llX %016llX %016llX %016llX %016llX",
+                 (unsigned long long)u->uc_mcontext.regs[8], (unsigned long long)u->uc_mcontext.regs[9],
+                 (unsigned long long)u->uc_mcontext.regs[10], (unsigned long long)u->uc_mcontext.regs[11],
+                 (unsigned long long)u->uc_mcontext.regs[12], (unsigned long long)u->uc_mcontext.regs[13],
+                 (unsigned long long)u->uc_mcontext.regs[14], (unsigned long long)u->uc_mcontext.regs[15]);
+            LOGE("  host x16-x23 %016llX %016llX %016llX %016llX %016llX %016llX %016llX %016llX",
+                 (unsigned long long)u->uc_mcontext.regs[16], (unsigned long long)u->uc_mcontext.regs[17],
+                 (unsigned long long)u->uc_mcontext.regs[18], (unsigned long long)u->uc_mcontext.regs[19],
+                 (unsigned long long)u->uc_mcontext.regs[20], (unsigned long long)u->uc_mcontext.regs[21],
+                 (unsigned long long)u->uc_mcontext.regs[22], (unsigned long long)u->uc_mcontext.regs[23]);
+            LOGE("  host x24-x30 %016llX %016llX %016llX %016llX %016llX %016llX %016llX",
+                 (unsigned long long)u->uc_mcontext.regs[24], (unsigned long long)u->uc_mcontext.regs[25],
+                 (unsigned long long)u->uc_mcontext.regs[26], (unsigned long long)u->uc_mcontext.regs[27],
+                 (unsigned long long)u->uc_mcontext.regs[28], (unsigned long long)u->uc_mcontext.regs[29],
+                 (unsigned long long)u->uc_mcontext.regs[30]);
+            Dl_info di{};
+            if (dladdr(reinterpret_cast<void*>(&CrashDiagnostics), &di) && di.dli_fbase) {
+                uintptr_t b = reinterpret_cast<uintptr_t>(di.dli_fbase);
+                LOGE("  libmain base %p pc+%llX lr+%llX last_icall %08X watched %08X", di.dli_fbase,
+                     (unsigned long long)(uintptr_t(u->uc_mcontext.pc) - b),
+                     (unsigned long long)(uintptr_t(u->uc_mcontext.regs[30]) - b), t->ctx->last_icall,
+                     mem::WatchedChunk());
+            }
+        }
+        // the allocator's spill: dump the chunk it was working on and the mstate bin heads
+        uint32_t dump = t->ctx->ebp;
+        if (mem::IsCommitted(dump) && mem::IsCommitted(dump + 32))
+            LOGE("  dbg ebp %08X: %08X %08X %08X %08X %08X %08X %08X %08X", dump, kernel::R32(dump), kernel::R32(dump + 4),
+                 kernel::R32(dump + 8), kernel::R32(dump + 12), kernel::R32(dump + 16), kernel::R32(dump + 20),
+                 kernel::R32(dump + 24), kernel::R32(dump + 28));
+        LOGE("  dbg mstate %08X %08X %08X %08X %08X %08X %08X %08X", kernel::R32(0x3F2110), kernel::R32(0x3F2114),
+             kernel::R32(0x3F2118), kernel::R32(0x3F211C), kernel::R32(0x3F2144), kernel::R32(0x3F2148),
+             kernel::R32(0x3F214C), kernel::R32(0x3F2150));
+        kernel::LogGuestStack(*t->ctx, 256);
+    } else {
+        LOGE("=== signal %d at %p (no guest thread) ===", sig, info ? info->si_addr : nullptr);
+    }
+    logx::Flush();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+void InstallCrashDiagnostics() {
+    struct sigaction sa{};
+    sa.sa_sigaction = CrashDiagnostics;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigaction(sig, &sa, nullptr);
+    LOGE("dbg build crash-registers-2");
+}
+}  // namespace
+
 int main(int argc, char** argv) {
+#ifdef __ANDROID__
+    setenv("XBE_CAPTURE_DIR", "/sdcard/Sims2/capture", 1);
+#endif
     // SDL sets the activity's orientation from the window it is asked for, over the manifest's sensorLandscape
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     app::g_args.assign(argv + 1, argv + argc);
+    InstallCrashDiagnostics();
     // no log file: the release keeps nothing on the device
 
     std::string title = app::Narrow(app::kGame.title);

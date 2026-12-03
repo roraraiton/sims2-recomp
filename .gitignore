@@ -1,44 +1,47 @@
+# the player's on files, and what the build makes from them
+# symlinks to the player's copy and the recompiled code: no trailing slash, which would match only directories
+/assets
+/generated
+iso/
+*.iso
+*.xbe
+
+# dependencies Gradle and CMake fetch
+third_party/
+
 # build
-/out/
-/build/
+out/
+.build/
+build/
+app/build/
+.cxx/
+.gradle/
+.kotlin/
+*.apk
+*.aab
+*.log
 *.zip
-*.pdb
 *.exe
+*.pdb
 *.obj
 *.o
-
-# recompiled code, derived from the game
-/generated/
-
-# user's own game files: the disc image and everything extracted from it, plus the
-# 4k movie assets regenerated from them by tools/upscale_movies.py
-/assets/
-/assets/movies_4k/
-*.iso
-
-# downloaded media tools; tools/upscale_movies.py itself stays tracked
 /tools/bin/
-
-# locally installed build toolchain
 /.toolchain/
+/.local/
+__pycache__/
 
-# runtime files
+# machine and signing
+local.properties
+*.jks
+*.keystore
+
+# runtime files, from a desktop run of the same code
 settings.toml
-/logs/
 /hdd/
+/logs/
 /CrashDumps/
 
-# Release artifacts: built by release.sh / release.bat, attached to a GitHub
-# release, never committed.
-/Sims2-linux-x64.tar.zst
-/Sims2-win64.zip
-/Sims2.zip
-
 # editors
-.vs/
-.vscode/
 .idea/
-
-# Local temporary folder
-.local
-__pycache__/
+.vscode/
+*.iml

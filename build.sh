@@ -1,58 +1,50 @@
 #!/usr/bin/env bash
-# The Sims 2 - native Linux build (Vulkan + SDL3, no Wine).
-# Mirrors build.bat: configure, build xbe_symbols and write config/game.toml
-# on first run, then build the game.
-set -euo pipefail
-
-PRESET="${1:-linux-release}"
+# The Sims 2 Android: recompiles default.xbe on this PC, then builds the APK. Everything runs on Linux: the recompiler is
+# built with the host's clang, the APK with the NDK Gradle points at.
+set -e
+GAME_TITLE="The Sims 2"
+GAME_XBE=default.xbe
 cd "$(dirname "$0")"
 
-GAME_XBE="default.xbe"
-GAME_EXE="Sims2"
-OUT="out/build/${PRESET}"
-
 echo
-echo "  The Sims 2 - build (${PRESET})"
-echo "  ================================================"
+echo "  $GAME_TITLE"
+echo "  ======================"
 echo
 
-if [ ! -f "assets/${GAME_XBE}" ]; then
-    echo "  Put the full game files in the assets folder first:" >&2
-    echo "    $(pwd)/assets" >&2
-    echo "  It needs ${GAME_XBE} with the game's folders beside it." >&2
+fail() {
+    echo
+    echo "  BUILD FAILED. $1"
+    echo
     exit 1
+}
+
+if [ ! -f "assets/$GAME_XBE" ]; then
+    echo "  Put the game in the assets folder first:"
+    echo "    $PWD/assets"
+    echo "  It needs $GAME_XBE, or the disc image (.iso) beside it."
+    fail ""
 fi
 
-# toolchain
-echo "[1/3] Toolchain"
-MISSING=""
-for tool in clang clang++ cmake ninja; do
-    command -v "$tool" >/dev/null 2>&1 || MISSING="${MISSING} ${tool}"
-done
-if [ -n "$MISSING" ]; then
-    echo "  missing:${MISSING}" >&2
-    echo "  Install clang, cmake and ninja, then run this again." >&2
-    exit 1
-fi
-clang++ --version | head -n 1
+export ANDROID_HOME="${ANDROID_HOME:-${HOME}/Android/Sdk}"
+export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+[ -f local.properties ] || echo "sdk.dir=${ANDROID_HOME}" > local.properties
 
-# symbols
-echo "[2/3] XDK symbols"
-cmake --preset "${PRESET}" > /dev/null
-if [ -f config/game.toml ]; then
-    echo "      config/game.toml already present"
+# ---------------------------------------------------------------- recompiled code
+echo "[1/2] Recompiled code"
+if [ -f generated/game/x86_func_mapping.cpp ]; then
+    echo "      generated/game is there"
 else
-    cmake --build --preset "${PRESET}" --target xbe_symbols > /dev/null
-    mkdir -p config
-    "${OUT}/xbe_symbols" "assets/${GAME_XBE}" sdk/xdk --out config/game.toml
+    echo "      building xbe_recomp and recompiling $GAME_XBE: 15 to 60 minutes ..."
+    cmake -S tools/host -B out/host -G Ninja -DCMAKE_BUILD_TYPE=Release >/dev/null || fail "Read the last message above."
+    cmake --build out/host || fail "Read the last message above."
+    ./out/host/xbe_recomp config/game.toml --xdk sdk/xdk || fail "Read the last message above."
 fi
 
-# game
-echo "[3/3] Game code"
-echo "      first build recompiles ${GAME_XBE}, expect a long build ..."
-cmake --build --preset "${PRESET}"
+# ---------------------------------------------------------------- apk
+echo "[2/2] APK"
+./gradlew assembleRelease || fail "Read the last message above."
 
 echo
-echo "  The Sims 2 built."
-echo "  ${OUT}/${GAME_EXE}"
+echo "  $GAME_TITLE built."
+echo "  app/build/outputs/apk/release/app-release.apk"
 echo

@@ -710,6 +710,73 @@ uint8_t ShadowDepthKind(uint32_t format) { return format == kFmtD16 || format ==
 // bytes per row of a 32 bit surface in guest memory, rounded to 64
 uint32_t GuestPitch(uint32_t width) { return (width * 4 + 63) & ~63u; }
 
+// Convert the renderer's BGRA pixels to the actual linear Xbox surface layout. In particular,
+// a 16-bit 128x128 target has 0x8000 bytes of guest storage, not the 0x10000 BGRA bytes.
+bool WriteGuestColorRow(uint32_t format, uint8_t* dst, const uint8_t* src, uint32_t width) {
+    auto five = [](uint8_t c) { return uint16_t(c >> 3); };
+    auto six = [](uint8_t c) { return uint16_t(c >> 2); };
+    auto four = [](uint8_t c) { return uint16_t(c >> 4); };
+    for (uint32_t x = 0; x < width; x++) {
+        const uint8_t* p = src + size_t(x) * 4;
+        uint16_t v = 0;
+        switch (format) {
+            case 0x06: case 0x12: case 0x07: case 0x1E:
+                std::memcpy(dst + size_t(x) * 4, p, 4);
+                continue;
+            case 0x02: case 0x10:
+                v = five(p[0]) | (five(p[1]) << 5) | (five(p[2]) << 10) | (p[3] >= 128 ? 0x8000 : 0);
+                break;
+            case 0x03: case 0x1C:
+                v = five(p[0]) | (five(p[1]) << 5) | (five(p[2]) << 10) | 0x8000;
+                break;
+            case 0x04: case 0x1D:
+                v = four(p[0]) | (four(p[1]) << 4) | (four(p[2]) << 8) | (four(p[3]) << 12);
+                break;
+            case 0x05: case 0x11:
+                v = five(p[0]) | (six(p[1]) << 5) | (five(p[2]) << 11);
+                break;
+            case 0x38: case 0x3D:
+                v = (p[3] >= 128 ? 1 : 0) | (five(p[0]) << 1) | (five(p[1]) << 6) | (five(p[2]) << 11);
+                break;
+            case 0x39: case 0x3E:
+                v = four(p[3]) | (four(p[0]) << 4) | (four(p[1]) << 8) | (four(p[2]) << 12);
+                break;
+            case 0x13: dst[x] = p[2]; continue;
+            case 0x1B: dst[x] = p[3]; continue;
+            case 0x1F: dst[x] = p[3]; continue;
+            case 0x20: v = uint16_t(p[2]) | (uint16_t(p[3]) << 8); break;
+            case 0x16: v = uint16_t(p[1]) | (uint16_t(p[2]) << 8); break;
+            case 0x17: v = uint16_t(p[2]) | (uint16_t(p[1]) << 8); break;
+            case 0x35: v = uint16_t(p[2]) * 257u; break;
+            case 0x37: v = five(p[2]) | (five(p[1]) << 5) | (six(p[0]) << 10); break;
+            case 0x3F:
+                dst[x * 4] = p[2]; dst[x * 4 + 1] = p[1]; dst[x * 4 + 2] = p[0]; dst[x * 4 + 3] = p[3];
+                continue;
+            case 0x40:
+                dst[x * 4] = p[3]; dst[x * 4 + 1] = p[2]; dst[x * 4 + 2] = p[1]; dst[x * 4 + 3] = p[0];
+                continue;
+            case 0x41:
+                dst[x * 4] = p[3]; dst[x * 4 + 1] = p[0]; dst[x * 4 + 2] = p[1]; dst[x * 4 + 3] = p[2];
+                continue;
+            default: return false;
+        }
+        std::memcpy(dst + size_t(x) * (Format(format).bits / 8), &v, 2);
+    }
+    return true;
+}
+
+bool SupportsGuestColorReadback(uint32_t format) {
+    switch (format) {
+        case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07:
+        case 0x10: case 0x11: case 0x12: case 0x13: case 0x16: case 0x17:
+        case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F: case 0x20:
+        case 0x35: case 0x37: case 0x38: case 0x39: case 0x3D: case 0x3E:
+        case 0x3F: case 0x40: case 0x41:
+            return true;
+        default: return false;
+    }
+}
+
 // an image and the views draws, passes and attachments take of it; destroyed once the frame that last used it is
 // done (the backend holds it in that frame's garbage)
 struct Image {
@@ -744,6 +811,7 @@ struct Target {
     bool depth = false;
     uint32_t gw = 0, gh = 0, w = 0, h = 0;
     uint32_t data = 0, bytes = 0;
+    uint32_t guest_format = 0, guest_pitch = 0;
     uint64_t epoch = 0, sig = 0;  // last lock seen, guest memory as last matched
     bool drawn = false;           // the GPU wrote it since the last readback
     std::vector<uint8_t> read;    // what Sync left in guest memory
@@ -1387,9 +1455,11 @@ private:
         ImageRef down;
         uint64_t fence[kFrames] = {};
         uint64_t frame[kFrames] = {};
+        uint64_t sig[kFrames] = {};
         uint64_t delivered = 0;
         uint32_t gw = 0;
         uint32_t gh = 0;
+        uint32_t guest_pitch = 0, guest_format = 0;
         uint32_t next = 0;
     };
     std::unordered_map<uint32_t, Late> late_;
@@ -2507,6 +2577,14 @@ uint64_t TargetMapKey(uint32_t data, bool depth) { return uint64_t(data) << 1 | 
 void VulkanBackend::ReleaseTarget(std::unordered_map<uint64_t, Target>::iterator it) {
     if (bound_rt_ == &it->second || bound_ds_ == &it->second) bound_rt_ = bound_ds_ = nullptr;
     if (att_color_ == it->second.res.get() || att_depth_ == it->second.res.get()) SetAttachments(nullptr, nullptr);
+    if (!it->second.depth) {
+        std::lock_guard lock(late_lock_);
+        auto late = late_.find(it->second.data);
+        if (late != late_.end()) {
+            ResetLate(late->second, it->second);
+            late_.erase(late);
+        }
+    }
     Release(it->second.res);
     Release(it->second.fb);
     targets_.erase(it);
@@ -2565,7 +2643,12 @@ Target* VulkanBackend::FindTarget(const Surface& s, bool depth) {
 Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     if (!s.header) return nullptr;
     TargetSlot slot = FindTargetSlot(s, depth);
-    if (slot.sized) return &slot.it->second;
+    TextureDesc desc;
+    bool described = DescribeSurface(s, desc);
+    uint32_t guest_pitch = described && desc.pitch ? desc.pitch : GuestPitch(slot.gw);
+    uint32_t guest_format = described ? desc.format : 0x12u;
+    if (slot.sized && slot.it->second.guest_pitch == guest_pitch &&
+        slot.it->second.guest_format == guest_format) return &slot.it->second;
     if (slot.it != targets_.end()) ReleaseTarget(slot.it);
     Target t;
     t.depth = depth;
@@ -2575,8 +2658,14 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     g_perf.targets++;
     ClearNewTarget(t);
     t.data = slot.data;
-    t.bytes = GuestPitch(slot.gw) * slot.gh;
-    if (depth) t.bytes = slot.gw * slot.gh * 4;
+    t.guest_format = guest_format;
+    t.guest_pitch = guest_pitch;
+    t.bytes = guest_pitch * slot.gh;
+    LOG_FIRST(32, "vulkan: target %08X %ux%u format=%02X pitch=%u bytes=%X", t.data, t.gw, t.gh,
+              t.guest_format, t.guest_pitch, t.bytes);
+    if (slot.data <= 0x81311200u && uint64_t(slot.data) + t.bytes > 0x81311200u)
+        LOGE("dbg target covers heap chunk data=%08X bytes=%08X size=%ux%u depth=%u header=%08X", slot.data, t.bytes,
+             slot.gw, slot.gh, unsigned(depth), s.header);
     t.epoch = DirtyEpoch(slot.data);
     t.sig = MemSig(slot.data, t.bytes);
     Target& ref = targets_[slot.key];
@@ -4309,7 +4398,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     DrawGeometry(a);
 }
 
-// PES5's shadows on the pitch, as a frame of a match draws them: each player's body flattened onto the ground once
+// Sims 2's shadows on the pitch, as a frame of a match draws them: each player's body flattened onto the ground once
 // for each stadium light (a programmable vertex shader over a 1x1 texture, its alpha the texture factor's, blended
 // without writing depth), and a soft blob under the feet (a world space quad, FVF XYZ | DIFFUSE | TEX1, its texture
 // times the texture factor at the same faint alpha). Nothing else in a match draws a 1x1 texture that way. A player's
@@ -5302,6 +5391,14 @@ void VulkanBackend::Present(const Surface& front) {
     PerfScope perf_present{g_perf.present};
     shadow_frame_ = false;
     shadow_light_ = 0;
+#ifdef __ANDROID__
+    const std::filesystem::path capture_trigger = "/sdcard/Sims2/capture-now";
+    if (std::filesystem::exists(capture_trigger)) {
+        std::error_code ec;
+        std::filesystem::remove(capture_trigger, ec);
+        g_capture = true;
+    }
+#endif
     if (cap_) {
         FinishCapture(front);
     } else if (g_capture.exchange(false) && CaptureOn()) {
@@ -5394,13 +5491,56 @@ void VulkanBackend::Sync(uint32_t data, uint32_t) {
     // src.down, when there is one, stays alive until ReadBack is done
     CopySource src = PrepareCopySource(t, {});
     if (!src.res) return;
+    uint32_t guest_bytes = t.bytes;
+    if (!SupportsGuestColorReadback(t.guest_format) ||
+        t.guest_pitch < t.gw * (Format(t.guest_format).bits / 8)) {
+        LOGE("vulkan: unsupported color readback format %02X pitch %u at %08X", t.guest_format, t.guest_pitch, data);
+        t.drawn = false;
+        return;
+    }
+    uint64_t guest_sig = MemSig(data, guest_bytes);
+    if (guest_sig != t.sig) {
+        LOGE("vulkan: skipped stale target readback %08X+%08X after guest memory changed", data, guest_bytes);
+        t.drawn = false;
+        t.sig = guest_sig;
+        t.read.clear();
+        return;
+    }
+    if (mem::OverlapsGuestHeapFreeRange(data, guest_bytes)) {
+        LOGE("vulkan: skipped stale target readback %08X+%08X over guest heap free chunk", data, guest_bytes);
+        t.drawn = false;
+        return;
+    }
+    static std::atomic<uint32_t> readback_logs{0};
+    if (readback_logs.fetch_add(1) < 500)
+        LOGE("dbg sync range %08X+%08X target=%ux%u", data, guest_bytes, t.gw, t.gh);
     std::vector<uint8_t> px;
     if (!ReadBack(src.res, t.gw, t.gh, px)) return;
-    // color targets are 32 bit linear in guest memory, the pitch rounds to 64 bytes
-    uint32_t pitch = GuestPitch(t.gw);
+    // ReadBack may wait for the GPU while another guest thread frees or reuses this allocation.
+    uint64_t current_sig = MemSig(data, guest_bytes);
+    if (current_sig != t.sig) {
+        LOGE("vulkan: skipped stale target readback %08X+%08X after guest memory changed during readback", data,
+             guest_bytes);
+        t.drawn = false;
+        t.sig = current_sig;
+        t.read.clear();
+        return;
+    }
+    if (mem::OverlapsGuestHeapFreeRange(data, guest_bytes)) {
+        LOGE("vulkan: skipped stale target readback %08X+%08X over guest heap free chunk after readback", data,
+             guest_bytes);
+        t.drawn = false;
+        return;
+    }
+    uint32_t pitch = t.guest_pitch;
     uint8_t* guest = static_cast<uint8_t*>(kernel::HostPtr(data));
-    for (uint32_t y = 0; y < t.gh; y++) std::memcpy(guest + size_t(y) * pitch, &px[size_t(y) * t.gw * 4], t.gw * 4);
-    t.read = std::move(px);
+    if (data <= 0x81311200u && uint64_t(data) + uint64_t(pitch) * t.gh > 0x81311200u)
+        LOGE("dbg sync writes heap chunk data=%08X bytes=%08llX size=%ux%u pitch=%u", data,
+             (unsigned long long)(uint64_t(pitch) * t.gh), t.gw, t.gh, pitch);
+    for (uint32_t y = 0; y < t.gh; y++)
+        WriteGuestColorRow(t.guest_format, guest + size_t(y) * pitch, &px[size_t(y) * t.gw * 4], t.gw);
+    if (Format(t.guest_format).bits == 32) t.read = std::move(px);
+    else t.read.clear();
     t.drawn = false;
     t.sig = MemSig(t.data, t.bytes);
 }
@@ -5438,9 +5578,29 @@ bool VulkanBackend::DeliverLate(uint32_t data) {
     if (l.fence[best] > l.delivered) {
         const Buffer& rb = *l.rb[best];
         vmaInvalidateAllocation(vma_, rb.alloc, 0, VK_WHOLE_SIZE);
-        uint32_t pitch = GuestPitch(l.gw);
+        uint32_t pitch = l.guest_pitch;
+        if (!SupportsGuestColorReadback(l.guest_format) ||
+            pitch < l.gw * (Format(l.guest_format).bits / 8)) {
+            LOGE("vulkan: unsupported late color readback format %02X pitch %u at %08X", l.guest_format, pitch, data);
+            l.delivered = l.fence[best];
+            return true;
+        }
+        uint64_t guest_sig = MemSig(data, pitch * l.gh);
+        if (guest_sig != l.sig[best]) {
+            LOGE("vulkan: skipped late stale target readback %08X+%08X after guest memory changed", data,
+                 pitch * l.gh);
+            l.delivered = l.fence[best];
+            return true;
+        }
+        if (mem::OverlapsGuestHeapFreeRange(data, pitch * l.gh)) {
+            LOGE("vulkan: skipped late stale target readback %08X+%08X over guest heap free chunk", data,
+                 pitch * l.gh);
+            l.delivered = l.fence[best];
+            return true;
+        }
         uint8_t* dst = static_cast<uint8_t*>(kernel::HostPtr(data));
-        for (uint32_t y = 0; y < l.gh; y++) std::memcpy(dst + size_t(y) * pitch, rb.map + size_t(y) * l.gw * 4, l.gw * 4);
+        for (uint32_t y = 0; y < l.gh; y++)
+            WriteGuestColorRow(l.guest_format, dst + size_t(y) * pitch, rb.map + size_t(y) * l.gw * 4, l.gw);
         l.delivered = l.fence[best];
     }
     return true;
@@ -5455,6 +5615,8 @@ void VulkanBackend::ResetLate(Late& l, const Target& t) {
     l = Late{};
     l.gw = t.gw;
     l.gh = t.gh;
+    l.guest_pitch = t.guest_pitch;
+    l.guest_format = t.guest_format;
 }
 
 // the target as a guest sized BGRA copy source, shrunk into l.down when it is not one already
@@ -5489,7 +5651,7 @@ void VulkanBackend::RecordLate(uint32_t data) {
     t.read.clear();
     std::lock_guard lock(late_lock_);
     Late& l = late_[data];
-    if (l.gw != t.gw || l.gh != t.gh) {
+    if (l.gw != t.gw || l.gh != t.gh || l.guest_pitch != t.guest_pitch || l.guest_format != t.guest_format) {
         if (diag::Perf()) LOG_FIRST(16, "perf: late %08X ring reset, %ux%u -> %ux%u", data, l.gw, l.gh, t.gw, t.gh);
         ResetLate(l, t);
     }
@@ -5498,6 +5660,7 @@ void VulkanBackend::RecordLate(uint32_t data) {
     if (l.fence[slot] > CompletedFence()) return;
     Image* src = PrepareLateSource(t, l);
     if (!src) return;
+    l.sig[slot] = MemSig(data, t.bytes);
     RecordLateCopy(l, slot, src);
 }
 

@@ -1,4 +1,4 @@
-// The settings screen is the phone's own, not the game's: PES5Activity draws it in Java (SettingsDialog.java), so a
+// The settings screen is the phone's own, not the game's: Sims2Activity draws it in Java (SettingsDialog.java), so a
 // value is read once when the panel opens and written one at a time as it is changed, across JNI rather than every
 // frame. The gear on the on-screen controls (TouchControls.java) opens it. The controls' own JNI is here too.
 #include <jni.h>
@@ -45,7 +45,7 @@ void host::ControlsSync(bool pad) {
 }
 
 // the panel's values as one array, read when it opens
-extern "C" JNIEXPORT jintArray JNICALL Java_com_datfooldive_pes5_PES5Activity_nativeSettings(JNIEnv* env, jclass) {
+extern "C" JNIEXPORT jintArray JNICALL Java_com_datfooldive_sims2_Sims2Activity_nativeSettings(JNIEnv* env, jclass) {
     const app::Settings& s = app::Get();
     const game::Options& o = game::Opt();
     const app::Mode out = app::Output();
@@ -74,7 +74,7 @@ extern "C" JNIEXPORT jintArray JNICALL Java_com_datfooldive_pes5_PES5Activity_na
 }
 
 // one value as the panel moves it; commit writes the file, which a slider only does when it is let go
-extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_pes5_PES5Activity_nativeSettingsSet(JNIEnv*, jclass, jint key,
+extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_sims2_Sims2Activity_nativeSettingsSet(JNIEnv*, jclass, jint key,
                                                                                        jint value, jboolean commit) {
     app::Settings& s = app::Get();
     game::Options& o = game::Opt();
@@ -105,7 +105,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_pes5_PES5Activity_nativeS
 }
 
 // the settings back to a fresh install's, the controls' layout with them
-extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_pes5_PES5Activity_nativeSettingsDefaults(JNIEnv*, jclass) {
+extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_sims2_Sims2Activity_nativeSettingsDefaults(JNIEnv*, jclass) {
     app::Settings& s = app::Get();
     game::Options& o = game::Opt();
     s.render_percent = 67;
@@ -128,19 +128,19 @@ extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_pes5_PES5Activity_nativeS
 }
 
 // the on-screen controls (TouchControls.java): what the fingers hold, as it changes
-extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_pes5_TouchControls_nativeTouchPad(JNIEnv*, jclass, jint buttons,
+extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_sims2_TouchControls_nativeTouchPad(JNIEnv*, jclass, jint buttons,
                                                                                     jint analog, jfloat lx, jfloat ly,
                                                                                     jfloat rx, jfloat ry) {
     touch::Set(uint32_t(buttons), uint32_t(analog), lx, ly, rx, ry);
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_pes5_TouchControls_nativeTouchSwipe(JNIEnv*, jclass, jfloat dx,
+extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_sims2_TouchControls_nativeTouchSwipe(JNIEnv*, jclass, jfloat dx,
                                                                                       jfloat dy) {
     touch::Swipe(dx, dy);
 }
 
 // their layout: x, y and size for each control in touch.cpp's Unit order
-extern "C" JNIEXPORT jfloatArray JNICALL Java_com_datfooldive_pes5_TouchControls_nativeControls(JNIEnv* env, jclass) {
+extern "C" JNIEXPORT jfloatArray JNICALL Java_com_datfooldive_sims2_TouchControls_nativeControls(JNIEnv* env, jclass) {
     const int n = touch::Units();
     std::vector<jfloat> v(size_t(n) * 3);
     for (int i = 0; i < n; i++) {
@@ -156,12 +156,12 @@ extern "C" JNIEXPORT jfloatArray JNICALL Java_com_datfooldive_pes5_TouchControls
 }
 
 // one control moved or sized in the layout editor; commit writes the file, as a drag or a size bar is let go
-extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_pes5_TouchControls_nativeControlSet(JNIEnv*, jclass, jint unit,
+extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_sims2_TouchControls_nativeControlSet(JNIEnv*, jclass, jint unit,
                                                                                       jfloat x, jfloat y,
                                                                                       jfloat scale, jboolean commit) {
     touch::SetUnit(unit, x, y, scale, commit);
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_pes5_TouchControls_nativeControlsReset(JNIEnv*, jclass) {
+extern "C" JNIEXPORT void JNICALL Java_com_datfooldive_sims2_TouchControls_nativeControlsReset(JNIEnv*, jclass) {
     touch::ResetUnits();
 }
