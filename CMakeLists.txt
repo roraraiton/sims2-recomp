@@ -78,7 +78,7 @@ list(FILTER RUNTIME_SOURCES EXCLUDE REGEX
      "/runtime/app/(main|splash|system_info|game_code|handover)(_linux)?\\.cpp$|/runtime/app/game_files\\.cpp$|/runtime/gpu/(d3d12|render_thread|texturedumper)\\.cpp$|/runtime/audio/xaudio2\\.cpp$")
 # the game's sources, its own Vulkan backend and Linux game_files left out
 file(GLOB GAME_HOST_SOURCES CONFIGURE_DEPENDS ${GAME}/*/*.cpp)
-list(FILTER GAME_HOST_SOURCES EXCLUDE REGEX "/src/d3d/vulkan_linux\\.cpp$|/src/common/game_files\\.cpp$")
+list(FILTER GAME_HOST_SOURCES EXCLUDE REGEX "/src/d3d/vulkan_linux\\.cpp$|/src/common/(game_files|input_kbm|overlay|pad_script)\\.cpp$|/src/game/d3d_callback\\.cpp$")
 file(GLOB ANDROID_SOURCES CONFIGURE_DEPENDS ${NATIVE}/*.cpp)
 set(IMGUI_SOURCES ${imgui_SOURCE_DIR}/imgui.cpp ${imgui_SOURCE_DIR}/imgui_draw.cpp ${imgui_SOURCE_DIR}/imgui_tables.cpp
     ${imgui_SOURCE_DIR}/imgui_widgets.cpp ${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp)
