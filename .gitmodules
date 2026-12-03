@@ -1,4 +1,0 @@
-[submodule "sdk"]
-	path = sdk
-	url = https://github.com/abilliontokens/XboxXBERecomp.git
-	branch = sims2-port-fixes
